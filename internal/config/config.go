@@ -65,7 +65,7 @@ func Resolve(v *viper.Viper, requirePAT bool) (Profile, error) {
 	prefix := "profiles." + name + "."
 	profile := Profile{
 		Name:                  name,
-		BaseURL:               strings.TrimRight(strings.TrimSpace(v.GetString(prefix+"base_url")), "/"),
+		BaseURL:               CanonicalBaseURL(v.GetString(prefix + "base_url")),
 		Deployment:            strings.TrimSpace(v.GetString(prefix + "deployment")),
 		PATEnv:                strings.TrimSpace(v.GetString(prefix + "pat_env")),
 		CABundle:              strings.TrimSpace(v.GetString(prefix + "ca_bundle")),
@@ -76,6 +76,13 @@ func Resolve(v *viper.Viper, requirePAT bool) (Profile, error) {
 	}
 	if profile.BaseURL == "" {
 		return Profile{}, fmt.Errorf("profile %q requires base_url", name)
+	}
+	if profile.CABundle != "" && !filepath.IsAbs(profile.CABundle) {
+		configFile := v.ConfigFileUsed()
+		if !filepath.IsAbs(configFile) {
+			return Profile{}, fmt.Errorf("profile %q requires an absolute ca_bundle without a configuration file", name)
+		}
+		profile.CABundle = filepath.Join(filepath.Dir(configFile), profile.CABundle)
 	}
 	if profile.Deployment == "" {
 		return Profile{}, fmt.Errorf("profile %q requires deployment", name)
@@ -91,6 +98,11 @@ func Resolve(v *viper.Viper, requirePAT bool) (Profile, error) {
 		return Profile{}, fmt.Errorf("profile %q has invalid positive limits", name)
 	}
 	return profile, nil
+}
+
+// CanonicalBaseURL preserves the Jira context path and ignores trailing slashes.
+func CanonicalBaseURL(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
 func integerDefault(v *viper.Viper, key string, fallback int) int {
@@ -118,6 +130,10 @@ func Load(v *viper.Viper, path string) error {
 		}
 		path = filepath.Join(dir, "jiractl", "config.toml")
 	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("locate config file: %w", err)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		if !explicit && errors.Is(err, os.ErrNotExist) {
@@ -134,7 +150,11 @@ func Load(v *viper.Viper, path string) error {
 	if containsCredential(values) {
 		return errors.New("inline credentials are not supported in configuration")
 	}
-	return v.MergeConfigMap(values)
+	if err := v.MergeConfigMap(values); err != nil {
+		return err
+	}
+	v.SetConfigFile(path)
+	return nil
 }
 
 // Reject literal credential fields at any depth. A future pat_env field names

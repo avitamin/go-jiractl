@@ -66,6 +66,55 @@ func TestSearchServerCapAndCursor(t *testing.T) {
 	}
 }
 
+func TestReadCursorsRejectWrongRefKindAndMalformedContents(t *testing.T) {
+	dir, err := os.MkdirTemp("", "strict-cursors-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ns := domain.Namespace{Kind: "jira", BaseURL: "https://example.invalid", Profile: "default", Principal: "key:synthetic", SchemaVersion: domain.SchemaVersion}
+	s := Session{Client: readFake(func(context.Context, string, string, url.Values, any, any) error {
+		t.Fatal("invalid cursor reached Jira reader")
+		return nil
+	}), Store: st, Namespace: ns}
+
+	wrongKind, err := st.Put(context.Background(), ns, []byte(`{"kind":"search","jql":"project=SYN","fields":["summary"],"limit":25}`), domain.Meta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Search(context.Background(), "", nil, 25, wrongKind.Ref); domain.AsError(err).Code != "INVALID_REFERENCE" {
+		t.Fatalf("artifact ref accepted as search cursor: %v", err)
+	}
+
+	badSearch, err := st.Save(context.Background(), "c", ns, searchCursor{Kind: "search", Limit: 25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Search(context.Background(), "", nil, 25, badSearch); domain.AsError(err).Code != "INVALID_REFERENCE" {
+		t.Fatalf("malformed search cursor accepted: %v", err)
+	}
+
+	badSection, err := st.Save(context.Background(), "c", ns, sectionCursor{Kind: "section", ID: "SYN-1", Section: "comments", Offset: -1, Limit: 25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Section(context.Background(), "SYN-1", "comments", 25, badSection); domain.AsError(err).Code != "INVALID_REFERENCE" {
+		t.Fatalf("malformed section cursor accepted: %v", err)
+	}
+
+	legacyField, err := st.Save(context.Background(), "c", ns, sectionCursor{Kind: "fields", Limit: 25, Items: []json.RawMessage{json.RawMessage(`{"id":"summary"}`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FieldSearch(context.Background(), "", 25, legacyField); domain.AsError(err).Code != "INVALID_REFERENCE" {
+		t.Fatalf("unbound legacy field cursor accepted: %v", err)
+	}
+}
+
 func TestMissingFieldPartialAndExplicitNull(t *testing.T) {
 	client := readFake(func(ctx context.Context, op, id string, q url.Values, body, out any) error {
 		return assign(out, map[string]any{"id": "1", "key": "SYN-1", "fields": map[string]any{"assignee": nil}})

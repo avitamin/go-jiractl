@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/url"
 	"time"
@@ -28,7 +29,7 @@ type jira interface {
 type access struct {
 	ttl        time.Duration
 	rule       func(string, string, string, string, string) (changeauth.Rule, error)
-	approve    func(string, []byte, []byte) ([]byte, error)
+	approve    func(context.Context, string, []byte, []byte) ([]byte, error)
 	verify     func(string, []byte, []byte) error
 	client     func() (jira, error)
 	connection [32]byte
@@ -230,7 +231,17 @@ func (s *Service) Approve(ctx context.Context, ref string) (map[string]any, erro
 	if err != nil {
 		return nil, err
 	}
-	token, err := auth.approve(p.Payload.Risk, p.message(), display)
+	// Human input must end when either the command or the plan expires.
+	expired := stale("plan expired before approval; prepare a new plan")
+	inputCtx, stop := context.WithTimeoutCause(ctx, p.Payload.Expires.Sub(s.now()), expired)
+	defer stop()
+	token, err := auth.approve(inputCtx, p.Payload.Risk, p.message(), display)
+	if errors.Is(context.Cause(inputCtx), expired) {
+		return nil, expired
+	}
+	if f := domain.ContextError(ctx.Err()); f != nil {
+		return nil, f
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +264,8 @@ func (s *Service) Approve(ctx context.Context, ref string) (map[string]any, erro
 
 func uncertain(ref string) error {
 	e := domain.Failure("WRITE_OUTCOME_UNKNOWN", "a request may already have been sent; check the result before taking further action", 10)
-	e.Recovery = map[string]any{"action": "change.reconcile", "plan_ref": ref}
+	e.Recovery = map[string]any{"action": "change.reconcile", "plan_ref": ref,
+		"hint": "If the site policy was removed, use change show to find the issue and compare it using the same Jira site and principal with read access."}
 	return e
 }
 
@@ -395,7 +407,11 @@ func (s *Service) Reconcile(ctx context.Context, ref string) (map[string]any, er
 	}
 	auth, err := s.authority()
 	if err != nil {
-		return nil, err
+		f := *domain.AsError(err)
+		f.Recovery = map[string]any{"action": "change.show", "plan_ref": ref,
+			"issue_id": str(p.Payload.Expected, "issue_id"),
+			"hint":     "Read the saved plan with change show. Use the same Jira site and principal with read access to compare issue get fields or issue section comments."}
+		return nil, &f
 	}
 	client, principal, err := s.live(ctx, auth)
 	if err != nil {

@@ -81,6 +81,9 @@ func (i *invocation) live(ctx context.Context) (*application.Session, error) {
 	i.session = &application.Session{Client: client, Namespace: i.ns, OpenStore: i.localStore}
 	// Failure remains visible when a workflow needs a principal-bound ref.
 	_ = i.session.Identity(ctx)
+	if f := domain.ContextError(ctx.Err()); f != nil {
+		return nil, f
+	}
 	i.ns = i.session.Namespace
 	return i.session, nil
 }
@@ -112,18 +115,33 @@ func (i *invocation) handler(id string, fn func(context.Context, *cobra.Command,
 	}
 }
 
-func executeProduct(args []string, stdout, stderr io.Writer) int {
+func executeProduct(args []string, stdout, stderr io.Writer) (exitCode int) {
 	root, v := newRoot(stdout, stderr)
 	i := &invocation{root: root, v: v, budget: 8192, deadline: 60, format: "json", command: "cli.parse"}
 	root.PersistentFlags().IntVar(&i.budget, "max-bytes", 8192, "Maximum JSON stdout bytes (1024..32768)")
 	root.PersistentFlags().IntVar(&i.deadline, "deadline-seconds", 60, "Invocation deadline")
 	root.PersistentFlags().StringVar(&i.format, "format", "json", "json or human")
-	root.PersistentFlags().Bool("debug", false, "Sanitized diagnostics")
+	var debug bool
+	root.PersistentFlags().BoolVar(&debug, "debug", false, "Sanitized diagnostics")
 	i.register()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	root.SetContext(ctx)
 	root.SetArgs(args)
+	started := time.Now()
+	defer func() {
+		if debug {
+			// Only internal identifiers and measured values go to stderr. CLI
+			// arguments, config values, Jira text and raw errors may be private.
+			code := "OK"
+			if i.result != nil && i.result.Error != nil {
+				code = i.result.Error.Code
+			} else if exitCode != 0 {
+				code = "CLI_ERROR"
+			}
+			fmt.Fprintf(stderr, "jiractl debug command=%s result=%s exit=%d elapsed_ms=%d\n", i.command, code, exitCode, time.Since(started).Milliseconds())
+		}
+	}()
 	cmd, err := root.ExecuteC()
 	defer func() {
 		if i.store != nil {
@@ -148,7 +166,10 @@ func executeProduct(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		var typed *domain.Error
 		if !errors.As(err, &typed) {
-			typed = parseFailure(args, cmd, err)
+			typed = domain.ContextError(err)
+			if typed == nil {
+				typed = parseFailure(args, cmd, err)
+			}
 		}
 		r := domain.ErrorResponse(i.command, profile, typed)
 		i.result = &r

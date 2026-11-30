@@ -16,6 +16,7 @@ build:
 	$(GO) build -ldflags '-X github.com/avitamin/go-jiractl/internal/buildinfo.Version=$(VERSION)' -o build/jiractl ./cmd/jiractl
 
 build-write-preview:
+	@test "$$($(GO) env GOOS)" = linux || { echo 'build-write-preview requires GOOS=linux (including WSL)' >&2; exit 1; }
 	$(GO) build -tags jiractl_write -ldflags '-X github.com/avitamin/go-jiractl/internal/buildinfo.Version=$(VERSION)' -o build/v0.2/jiractl ./cmd/jiractl
 
 test:

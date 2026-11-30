@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -49,7 +50,15 @@ func TestTTYHelper(t *testing.T) {
 		openTerminal:     openTTY,
 		readPrivateKey:   readPrivateKey,
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if os.Getenv("JIRACTL_TEST_TTY_DEADLINE") == "1" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+	}
 	approval, err := p.Approve(
+		ctx,
 		"medium",
 		[]byte("synthetic update APP-1"),
 		[]byte("first preview line\nsecond preview line"),
@@ -78,7 +87,7 @@ func TestApproveThroughRealTTY(t *testing.T) {
 	}
 
 	t.Run("correct phrase signs after full review", func(t *testing.T) {
-		captured, result := runPTYApproval(t, keyPath, public, phrase)
+		captured, result := runPTYApproval(t, keyPath, public, phrase, "")
 		if !bytes.HasPrefix(result, []byte("OK\n")) {
 			t.Fatalf("expected approval, result=%q, tty=%q", result, captured)
 		}
@@ -97,12 +106,26 @@ func TestApproveThroughRealTTY(t *testing.T) {
 
 	t.Run("wrong phrase produces no approval", func(t *testing.T) {
 		wrong := "synthetic wrong phrase"
-		captured, result := runPTYApproval(t, keyPath, public, wrong)
+		captured, result := runPTYApproval(t, keyPath, public, wrong, "")
 		if string(result) != "ERROR:POLICY_DENIED" {
 			t.Fatalf("expected policy denial, result=%q, tty=%q", result, captured)
 		}
 		if strings.Contains(captured, wrong) {
 			t.Fatalf("wrong passphrase was echoed to the terminal: %q", captured)
+		}
+	})
+
+	t.Run("deadline while reading the confirmation", func(t *testing.T) {
+		_, result := runPTYApproval(t, keyPath, public, phrase, "deadline")
+		if string(result) != "ERROR:DEADLINE_EXCEEDED" {
+			t.Fatalf("terminal deadline: %q", result)
+		}
+	})
+
+	t.Run("interrupt during password restores echo", func(t *testing.T) {
+		captured, result := runPTYApproval(t, keyPath, public, phrase, "interrupt")
+		if string(result) != "ERROR:INTERRUPTED" || strings.Contains(captured, phrase) {
+			t.Fatalf("terminal interrupt: result=%q tty=%q", result, captured)
 		}
 	})
 
@@ -132,7 +155,7 @@ func TestApproveThroughRealTTY(t *testing.T) {
 	})
 }
 
-func runPTYApproval(t *testing.T, keyPath string, public ed25519.PublicKey, phrase string) (string, []byte) {
+func runPTYApproval(t *testing.T, keyPath string, public ed25519.PublicKey, phrase, interruption string) (string, []byte) {
 	t.Helper()
 	master, slave, err := openTestPTY()
 	if err != nil {
@@ -145,6 +168,9 @@ func runPTYApproval(t *testing.T, keyPath string, public ed25519.PublicKey, phra
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := helperCommand(ctx, keyPath, resultPath, public)
+	if interruption == "deadline" {
+		cmd.Env = append(cmd.Env, "JIRACTL_TEST_TTY_DEADLINE=1")
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	if err := cmd.Start(); err != nil {
@@ -170,13 +196,22 @@ func runPTYApproval(t *testing.T, keyPath string, public ed25519.PublicKey, phra
 
 	var captured strings.Builder
 	waitForTTYOutput(t, chunks, done, &captured, "Type yes to approve:")
-	if _, err := io.WriteString(master, "yes\n"); err != nil {
-		t.Fatalf("write confirmation: %v", err)
-	}
-	waitForTTYOutput(t, chunks, done, &captured, "Key passphrase:")
-	waitForEcho(t, slave, false)
-	if _, err := io.WriteString(master, phrase+"\n"); err != nil {
-		t.Fatalf("write passphrase: %v", err)
+	if interruption != "deadline" {
+		if _, err := io.WriteString(master, "yes\n"); err != nil {
+			t.Fatalf("write confirmation: %v", err)
+		}
+		waitForTTYOutput(t, chunks, done, &captured, "Key passphrase:")
+		requireEcho(t, slave, false)
+		if interruption == "interrupt" {
+			if _, err := io.WriteString(master, phrase); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Process.Signal(os.Interrupt); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := io.WriteString(master, phrase+"\n"); err != nil {
+			t.Fatalf("write passphrase: %v", err)
+		}
 	}
 
 	select {
@@ -187,6 +222,7 @@ func runPTYApproval(t *testing.T, keyPath string, public ed25519.PublicKey, phra
 	case <-ctx.Done():
 		t.Fatalf("tty helper timed out: %v, output=%q", ctx.Err(), captured.String())
 	}
+	requireEcho(t, slave, true)
 	_ = slave.Close()
 	for chunk := range chunks {
 		captured.Write(chunk)
@@ -250,20 +286,15 @@ func waitForTTYOutput(t *testing.T, chunks <-chan []byte, done <-chan error, cap
 	}
 }
 
-func waitForEcho(t *testing.T, terminal *os.File, enabled bool) {
+func requireEcho(t *testing.T, terminal *os.File, enabled bool) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		state, err := unix.IoctlGetTermios(int(terminal.Fd()), unix.TCGETS)
-		if err != nil {
-			t.Fatalf("read terminal state: %v", err)
-		}
-		if state.Lflag&unix.ECHO != 0 == enabled {
-			return
-		}
-		time.Sleep(time.Millisecond)
+	state, err := unix.IoctlGetTermios(int(terminal.Fd()), unix.TCGETS)
+	if err != nil {
+		t.Fatalf("read terminal state: %v", err)
 	}
-	t.Fatalf("terminal echo did not become %v", enabled)
+	if (state.Lflag&unix.ECHO != 0) != enabled {
+		t.Fatalf("terminal echo should be %v", enabled)
+	}
 }
 
 func writeHelperResult(t *testing.T, path string, value []byte) {

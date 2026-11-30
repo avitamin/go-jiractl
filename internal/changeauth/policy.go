@@ -1,8 +1,8 @@
 package changeauth
 
 import (
-	"bufio"
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -13,7 +13,6 @@ import (
 	"io"
 	"math"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -21,10 +20,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/avitamin/go-jiractl/internal/config"
 	"github.com/avitamin/go-jiractl/internal/domain"
 	"github.com/pelletier/go-toml/v2"
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/term"
 )
 
 const policyPath = "/etc/jiractl/write-policy.toml"
@@ -35,7 +34,7 @@ type Policy struct {
 	privateKeyPath   string
 	trustedPublicKey ed25519.PublicKey
 	trustedKeyDigest [sha256.Size]byte
-	openTerminal     func() (approvalTerminal, error)
+	openTerminal     func(context.Context) (approvalTerminal, error)
 	readPrivateKey   func(string) ([]byte, error)
 }
 
@@ -150,12 +149,13 @@ func load(path string, files secureLoader) (*Policy, error) {
 		if err := validateBaseURL(configuredSite.BaseURL); err != nil || configuredSite.PATEnv == "" || len(configuredSite.Projects) == 0 {
 			return nil, denied("write policy is invalid")
 		}
-		if _, duplicate := seenSites[configuredSite.BaseURL]; duplicate {
+		baseURL := config.CanonicalBaseURL(configuredSite.BaseURL)
+		if _, duplicate := seenSites[baseURL]; duplicate {
 			return nil, denied("write policy is ambiguous")
 		}
-		seenSites[configuredSite.BaseURL] = struct{}{}
+		seenSites[baseURL] = struct{}{}
 
-		s := sitePolicy{baseURL: configuredSite.BaseURL, patEnv: configuredSite.PATEnv}
+		s := sitePolicy{baseURL: baseURL, patEnv: configuredSite.PATEnv}
 		if configuredSite.CABundle != "" {
 			if !filepath.IsAbs(configuredSite.CABundle) {
 				return nil, denied("write policy CA bundle path is unsafe")
@@ -221,6 +221,7 @@ func (p *Policy) Site(baseURL string) (Site, error) {
 	if p == nil {
 		return Site{}, denied("write policy is unavailable")
 	}
+	baseURL = config.CanonicalBaseURL(baseURL)
 	var match *sitePolicy
 	for i := range p.sites {
 		if p.sites[i].baseURL == baseURL {
@@ -348,21 +349,24 @@ type approvalToken struct {
 	Signature     string `json:"signature,omitempty"`
 }
 
-func (p *Policy) Approve(risk string, message, preview []byte) ([]byte, error) {
+func (p *Policy) Approve(ctx context.Context, risk string, message, preview []byte) ([]byte, error) {
 	if p == nil || p.openTerminal == nil || (risk != "low" && risk != "medium") {
 		return nil, denied("approval risk is not allowed")
 	}
-	terminal, err := p.openTerminal()
+	if err := domain.ContextError(ctx.Err()); err != nil {
+		return nil, err
+	}
+	terminal, err := p.openTerminal(ctx)
 	if err != nil {
-		return nil, denied("approval terminal is unavailable")
+		return nil, approvalInputError(ctx, "approval terminal is unavailable")
 	}
 	defer terminal.Close()
 	if err := terminal.WriteString("Approval message:\n" + safeDisplay(message) + "\nFull preview:\n" + safeDisplay(preview) + "\n"); err != nil {
-		return nil, denied("approval review could not be displayed")
+		return nil, approvalInputError(ctx, "approval review could not be displayed")
 	}
 	answer, err := terminal.ReadLine("Type yes to approve: ")
 	if err != nil || answer != "yes" {
-		return nil, denied("approval was not confirmed")
+		return nil, approvalInputError(ctx, "approval was not confirmed")
 	}
 
 	digest := sha256.Sum256(message)
@@ -373,7 +377,7 @@ func (p *Policy) Approve(risk string, message, preview []byte) ([]byte, error) {
 		}
 		passphrase, err := terminal.ReadPassword("Key passphrase: ")
 		if err != nil {
-			return nil, denied("medium-risk approval phrase could not be read")
+			return nil, approvalInputError(ctx, "medium-risk approval phrase could not be read")
 		}
 		defer clear(passphrase)
 		if len(passphrase) == 0 || p.readPrivateKey == nil {
@@ -407,6 +411,9 @@ func (p *Policy) Approve(risk string, message, preview []byte) ([]byte, error) {
 		signature := ed25519.Sign(*privateKey, payload)
 		token.KeySHA256 = base64.RawURLEncoding.EncodeToString(p.trustedKeyDigest[:])
 		token.Signature = base64.RawURLEncoding.EncodeToString(signature)
+	}
+	if err := domain.ContextError(ctx.Err()); err != nil {
+		return nil, err
 	}
 	encoded, err := json.Marshal(token)
 	if err != nil {
@@ -530,44 +537,9 @@ type approvalTerminal interface {
 	Close() error
 }
 
-type ttyTerminal struct {
-	file   *os.File
-	reader *bufio.Reader
-}
-
-func openTTY() (approvalTerminal, error) {
-	file, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return nil, err
+func approvalInputError(ctx context.Context, message string) error {
+	if err := domain.ContextError(ctx.Err()); err != nil {
+		return err
 	}
-	return &ttyTerminal{file: file, reader: bufio.NewReader(file)}, nil
+	return denied(message)
 }
-
-func (t *ttyTerminal) WriteString(value string) error {
-	_, err := io.WriteString(t.file, value)
-	return err
-}
-
-func (t *ttyTerminal) ReadLine(prompt string) (string, error) {
-	if err := t.WriteString(prompt); err != nil {
-		return "", err
-	}
-	line, err := t.reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
-	}
-	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
-}
-
-func (t *ttyTerminal) ReadPassword(prompt string) ([]byte, error) {
-	if err := t.WriteString(prompt); err != nil {
-		return nil, err
-	}
-	phrase, err := term.ReadPassword(int(t.file.Fd()))
-	if newlineErr := t.WriteString("\n"); err == nil {
-		err = newlineErr
-	}
-	return phrase, err
-}
-
-func (t *ttyTerminal) Close() error { return t.file.Close() }

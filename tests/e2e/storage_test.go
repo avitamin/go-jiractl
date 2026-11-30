@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,19 @@ import (
 	"github.com/avitamin/go-jiractl/internal/domain"
 	"github.com/avitamin/go-jiractl/internal/testjira"
 )
+
+func requireDebugLine(t *testing.T, diagnostics string, r domain.Response, exit int) {
+	t.Helper()
+	result := "OK"
+	if r.Error != nil {
+		result = r.Error.Code
+	}
+	prefix := fmt.Sprintf("jiractl debug command=%s result=%s exit=%d elapsed_ms=", r.Command, result, exit)
+	elapsed, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(diagnostics, prefix), "\n"), 10, 64)
+	if err != nil || diagnostics != fmt.Sprintf("%s%d\n", prefix, elapsed) {
+		t.Fatal("expected one debug line with command, result, exit and elapsed time")
+	}
+}
 
 func TestStorageReadOnlySubprocess(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
@@ -48,9 +63,10 @@ func TestStorageReadOnlySubprocess(t *testing.T) {
 			t.Fatalf("exit=%d want=%d output=%s", exitCode(err), want, out.String())
 		}
 		var r domain.Response
-		if json.Unmarshal(out.Bytes(), &r) != nil || stderr.Len() != 0 {
-			t.Fatal("invalid envelope or unexpected stderr")
+		if json.Unmarshal(out.Bytes(), &r) != nil {
+			t.Fatal("invalid envelope")
 		}
+		requireDebugLine(t, stderr.String(), r, want)
 		for _, secret := range []string{token, home, h.stateDir} {
 			if strings.Contains(out.String()+stderr.String(), secret) {
 				t.Fatal("secret or storage path leaked")
@@ -139,9 +155,10 @@ func TestStorageReadOnlyMount(t *testing.T) {
 		err := cmd.Run()
 		cancel()
 		var r domain.Response
-		if exitCode(err) != tt.exit || json.Unmarshal(out.Bytes(), &r) != nil || r.Status != tt.status || stderr.Len() != 0 {
+		if exitCode(err) != tt.exit || json.Unmarshal(out.Bytes(), &r) != nil || r.Status != tt.status {
 			t.Fatalf("read-only mount: exit=%d stdout=%s stderr=%s", exitCode(err), out.String(), stderr.String())
 		}
+		requireDebugLine(t, stderr.String(), r, tt.exit)
 		if tt.exit == 11 && (r.Error == nil || r.Error.Details["reason"] != "read_only_filesystem" || r.Error.Recovery["hint"] == nil) {
 			t.Fatalf("missing EROFS diagnosis: %+v", r.Error)
 		}

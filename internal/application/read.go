@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -214,16 +215,39 @@ type searchCursor struct {
 	Offset int
 }
 
+var cursorRefPattern = regexp.MustCompile(`^c_[0-9a-f]{32}$`)
+
+func validCursorRef(ref string) bool { return cursorRefPattern.MatchString(ref) }
+
+func validSearchCursor(c searchCursor) bool {
+	if c.Kind != "search" || strings.TrimSpace(c.JQL) == "" || c.Offset < 0 || c.Limit < 1 || c.Limit > 100 || len(c.Fields) == 0 {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, field := range c.Fields {
+		parsed, err := Fields("", field)
+		if err != nil || len(parsed) != 1 || parsed[0] != field || seen[field] {
+			return false
+		}
+		seen[field] = true
+	}
+	return true
+}
+
 func (s *Session) Search(ctx context.Context, jql string, fields []string, limit int, cursor string) (domain.Response, error) {
 	c := searchCursor{Kind: "search", JQL: jql, Fields: fields, Limit: limit}
 	if cursor != "" {
+		if !validCursorRef(cursor) {
+			return domain.Response{}, domain.Failure("INVALID_REFERENCE", "search cursor mismatch", 11)
+		}
 		if err := s.RequireStore(); err != nil {
 			return domain.Response{}, err
 		}
+		c = searchCursor{}
 		if err := s.Store.Load(ctx, cursor, s.Namespace, &c); err != nil {
 			return domain.Response{}, err
 		}
-		if c.Kind != "search" || c.Offset < 0 || c.Limit < 1 || c.Limit > 100 {
+		if !validSearchCursor(c) {
 			return domain.Response{}, domain.Failure("INVALID_REFERENCE", "search cursor mismatch", 11)
 		}
 	}

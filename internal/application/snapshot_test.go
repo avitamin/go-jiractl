@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -23,7 +24,9 @@ type snapshotReader struct {
 	searchCalls       int
 	issueCalls        map[string]int
 	commentStarts     []int
+	commentLimits     []int
 	failCommentAt     map[int]int
+	issueErrors       map[string]error
 	commentsTotal     int
 	commentEntered    chan struct{}
 	commentRelease    chan struct{}
@@ -50,7 +53,11 @@ func (f *snapshotReader) Read(ctx context.Context, operation, id string, query u
 			f.issueCalls = map[string]int{}
 		}
 		f.issueCalls[id]++
+		issueErr := f.issueErrors[id]
 		f.mu.Unlock()
+		if issueErr != nil {
+			return issueErr
+		}
 		for _, issue := range f.issues {
 			if issue.ID == id || issue.Key == id {
 				return copyJSON(issue, out)
@@ -62,6 +69,7 @@ func (f *snapshotReader) Read(ctx context.Context, operation, id string, query u
 		limit, _ := strconv.Atoi(query.Get("maxResults"))
 		f.mu.Lock()
 		f.commentStarts = append(f.commentStarts, start)
+		f.commentLimits = append(f.commentLimits, limit)
 		if f.failCommentAt[start] > 0 {
 			f.failCommentAt[start]--
 			f.mu.Unlock()
@@ -289,6 +297,275 @@ func TestSnapshotPartialPageFaultResumesWithoutRefetchingCompletedPage(t *testin
 	}
 	if len(records) != 1 || len(records[0].Sections["comments"].Pages) != 2 || !records[0].Sections["comments"].Complete {
 		t.Fatalf("bad resumed record: %+v", records)
+	}
+}
+
+func TestSnapshotJQLLimitInsideServerPageIsPartial(t *testing.T) {
+	reader := &snapshotReader{issues: snapshotIssues(175)}
+	session, _ := snapshotSession(t, reader)
+	r, err := session.Capture(context.Background(), CaptureOptions{JQL: "project=SYN", MaxIssues: 150, Fields: []string{"summary", "updated"}, Concurrency: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := r.Data.(snapshotManifest)
+	if r.Status != "ok" || manifest.Counts.Selected != 150 || manifest.SelectionComplete || manifest.LimitedBy != "user" {
+		t.Fatalf("truncated membership declared complete: %+v", manifest)
+	}
+}
+
+func TestSnapshotCommentCapRestrictsResumedPage(t *testing.T) {
+	reader := &snapshotReader{issues: snapshotIssues(1), commentsTotal: 175}
+	session, _ := snapshotSession(t, reader)
+	r, err := session.Capture(context.Background(), CaptureOptions{Keys: []string{"SYN-1"}, MaxIssues: 1, Fields: []string{"summary", "updated"}, Sections: []string{"comments"}, MaxComments: 150, Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := r.Data.(snapshotManifest)
+	if r.Status != "partial" || manifest.CaptureComplete || manifest.Counts.Failed != 1 {
+		t.Fatalf("comment cap declared complete: %+v", r)
+	}
+	reader.mu.Lock()
+	starts, limits := append([]int(nil), reader.commentStarts...), append([]int(nil), reader.commentLimits...)
+	reader.mu.Unlock()
+	if !slices.Equal(starts, []int{0, 100}) || !slices.Equal(limits, []int{100, 50}) {
+		t.Fatalf("comment paging starts=%v limits=%v", starts, limits)
+	}
+	records, err := session.loadRecords(context.Background(), manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if records[0].Sections["comments"].Complete || len(records[0].Sections["comments"].Pages) != 2 {
+		t.Fatalf("comment section completeness: %+v", records[0])
+	}
+	read, err := session.SnapshotRead(context.Background(), manifest.SnapshotRef, "SYN-1", "comments", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(read.Data.(map[string]any)["items"].([]json.RawMessage)); got != 150 {
+		t.Fatalf("captured comments = %d, want 150", got)
+	}
+}
+
+func TestSnapshotUnavailableKeyContinuesWithoutInventingID(t *testing.T) {
+	reader := &snapshotReader{issues: snapshotIssues(2)}
+	session, _ := snapshotSession(t, reader)
+	r, err := session.Capture(context.Background(), CaptureOptions{Keys: []string{"SYN-1", "SYN-MISSING", "SYN-2"}, MaxIssues: 3, Fields: []string{"summary", "updated"}, Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := r.Data.(snapshotManifest)
+	if r.Status != "partial" || manifest.SelectionComplete || manifest.LimitedBy != "source" || manifest.Counts.Selected != 2 || manifest.Counts.Captured != 2 {
+		t.Fatalf("unavailable key result: %+v", r)
+	}
+	if len(manifest.Errors) != 1 || manifest.Errors[0].Code != "NOT_FOUND_OR_NOT_VISIBLE" {
+		t.Fatalf("typed selection error missing: %+v", manifest.Errors)
+	}
+	if reader.issueCalls["SYN-2"] != 1 {
+		t.Fatalf("enumeration stopped before later key: %v", reader.issueCalls)
+	}
+}
+
+func TestSnapshotUnavailableKeyBeforeUserCapRemainsPartial(t *testing.T) {
+	reader := &snapshotReader{issues: snapshotIssues(2)}
+	session, _ := snapshotSession(t, reader)
+	r, err := session.Capture(context.Background(), CaptureOptions{Keys: []string{"SYN-MISSING", "SYN-1", "SYN-2"}, MaxIssues: 1, Fields: []string{"summary", "updated"}, Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := r.Data.(snapshotManifest)
+	if r.Status != "partial" || manifest.SelectionComplete || manifest.LimitedBy != "user" || !manifest.CaptureComplete || manifest.Counts != (snapshotCounts{Selected: 1, Captured: 1}) {
+		t.Fatalf("missing key hidden by user cap: %+v", r)
+	}
+	if len(manifest.Errors) != 1 || manifest.Errors[0].Code != "NOT_FOUND_OR_NOT_VISIBLE" || reader.issueCalls["SYN-2"] != 0 {
+		t.Fatalf("selection errors=%+v calls=%v", manifest.Errors, reader.issueCalls)
+	}
+	shown, err := session.Show(context.Background(), manifest.SnapshotRef)
+	if err != nil || shown.Status != "partial" || shown.Error == nil || shown.Error.Code != "PARTIAL_RESULT" {
+		t.Fatalf("show hid selection error: %+v %v", shown, err)
+	}
+}
+
+func TestSnapshotProfileAuthenticationFailureStopsWithRunRef(t *testing.T) {
+	reader := &snapshotReader{issues: snapshotIssues(2), issueErrors: map[string]error{"SYN-1": domain.Failure("AUTHENTICATION_FAILED", "synthetic auth failure", 3)}}
+	session, _ := snapshotSession(t, reader)
+	_, err := session.Capture(context.Background(), CaptureOptions{Keys: []string{"SYN-1", "SYN-2"}, MaxIssues: 2, Fields: []string{"summary"}, Concurrency: 1})
+	if err == nil {
+		t.Fatal("authentication failure accepted")
+	}
+	typed := domain.AsError(err)
+	if typed.Code != "AUTHENTICATION_FAILED" || typed.Recovery["run_ref"] == "" || reader.issueCalls["SYN-2"] != 0 {
+		t.Fatalf("authentication failure changed or treated per-key: %+v calls=%v", typed, reader.issueCalls)
+	}
+}
+
+func TestSnapshotTwoResumesKeepCompletedPages(t *testing.T) {
+	reader := &snapshotReader{issues: snapshotIssues(1), failCommentAt: map[int]int{100: 2}}
+	session, _ := snapshotSession(t, reader)
+	first, err := session.Capture(context.Background(), CaptureOptions{Keys: []string{"SYN-1"}, MaxIssues: 1, Fields: []string{"summary", "updated"}, Sections: []string{"comments"}, MaxComments: 200, Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := session.Resume(context.Background(), first.Data.(snapshotManifest).RunRef)
+	if err != nil || second.Status != "partial" {
+		t.Fatalf("first resume: %+v %v", second, err)
+	}
+	third, err := session.Resume(context.Background(), first.Data.(snapshotManifest).RunRef)
+	if err != nil || third.Status != "ok" {
+		t.Fatalf("second resume: %+v %v", third, err)
+	}
+	if !slices.Equal(reader.commentStarts, []int{0, 100, 100, 100}) {
+		t.Fatalf("completed page refetched: %v", reader.commentStarts)
+	}
+}
+
+func TestSnapshotConcurrentResumesRejectStaleCheckpoint(t *testing.T) {
+	reader := &snapshotReader{issues: snapshotIssues(1), failCommentAt: map[int]int{100: 1}}
+	session, _ := snapshotSession(t, reader)
+	first, err := session.Capture(context.Background(), CaptureOptions{Keys: []string{"SYN-1"}, MaxIssues: 1, Fields: []string{"summary", "updated"}, Sections: []string{"comments"}, MaxComments: 200, Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runRef := first.Data.(snapshotManifest).RunRef
+	reader.commentEntered = make(chan struct{}, 2)
+	reader.commentRelease = make(chan struct{}, 2)
+	type outcome struct {
+		response domain.Response
+		err      error
+	}
+	outcomes := make(chan outcome, 2)
+	for range 2 {
+		go func() {
+			r, resumeErr := session.Resume(context.Background(), runRef)
+			outcomes <- outcome{response: r, err: resumeErr}
+		}()
+	}
+	<-reader.commentEntered
+	<-reader.commentEntered
+	reader.commentRelease <- struct{}{}
+	reader.commentRelease <- struct{}{}
+	var successes, conflicts int
+	for range 2 {
+		result := <-outcomes
+		if result.err == nil && result.response.Status == "ok" {
+			successes++
+		} else if domain.AsError(result.err).Code == "PRECONDITION_FAILED" {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected resume outcome: %+v %v", result.response, result.err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("successes=%d conflicts=%d", successes, conflicts)
+	}
+}
+
+func TestSnapshotFullyCheckpointedConcurrentResumesUseFinalizationCAS(t *testing.T) {
+	reader := &snapshotReader{issues: snapshotIssues(1)}
+	session, st := snapshotSession(t, reader)
+	created, err := session.Capture(context.Background(), CaptureOptions{Keys: []string{"SYN-1"}, MaxIssues: 1, Fields: []string{"summary", "updated"}, Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runRef := created.Data.(snapshotManifest).RunRef
+	var runA, runB snapshotRun
+	revisionA, err := st.LoadRun(context.Background(), runRef, session.Namespace, &runA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revisionB, err := st.LoadRun(context.Background(), runRef, session.Namespace, &runB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revisionA != revisionB {
+		t.Fatalf("callers did not start from one revision: %q != %q", revisionA, revisionB)
+	}
+	type outcome struct {
+		response domain.Response
+		err      error
+	}
+	outcomes := make(chan outcome, 2)
+	go func() {
+		r, finalizeErr := session.continueCapture(context.Background(), runRef, &revisionA, &runA)
+		outcomes <- outcome{response: r, err: finalizeErr}
+	}()
+	go func() {
+		r, finalizeErr := session.continueCapture(context.Background(), runRef, &revisionB, &runB)
+		outcomes <- outcome{response: r, err: finalizeErr}
+	}()
+	var successes, conflicts int
+	for range 2 {
+		result := <-outcomes
+		if result.err == nil && result.response.Status == "ok" {
+			successes++
+		} else if domain.AsError(result.err).Code == "PRECONDITION_FAILED" {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected finalize outcome: %+v %v", result.response, result.err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("successes=%d conflicts=%d", successes, conflicts)
+	}
+}
+
+func TestSnapshotSequentialResumesCreateImmutableManifests(t *testing.T) {
+	reader := &snapshotReader{issues: snapshotIssues(1)}
+	session, _ := snapshotSession(t, reader)
+	created, err := session.Capture(context.Background(), CaptureOptions{Keys: []string{"SYN-1"}, MaxIssues: 1, Fields: []string{"summary", "updated"}, Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := created.Data.(snapshotManifest)
+	resumedOnce, err := session.Resume(context.Background(), first.RunRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := resumedOnce.Data.(snapshotManifest)
+	resumedTwice, err := session.Resume(context.Background(), first.RunRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	third := resumedTwice.Data.(snapshotManifest)
+	if first.SnapshotRef == second.SnapshotRef || first.SnapshotRef == third.SnapshotRef || second.SnapshotRef == third.SnapshotRef {
+		t.Fatalf("resume reused immutable snapshot refs: %q %q %q", first.SnapshotRef, second.SnapshotRef, third.SnapshotRef)
+	}
+	for _, ref := range []string{first.SnapshotRef, second.SnapshotRef, third.SnapshotRef} {
+		shown, showErr := session.Show(context.Background(), ref)
+		if showErr != nil || shown.Data.(snapshotManifest).SnapshotRef != ref {
+			t.Fatalf("manifest %s unavailable: %+v %v", ref, shown, showErr)
+		}
+	}
+}
+
+func TestSnapshotConcurrentMultiPageWorkers(t *testing.T) {
+	reader := &snapshotReader{issues: snapshotIssues(4), commentsTotal: 175}
+	session, _ := snapshotSession(t, reader)
+	r, err := session.Capture(context.Background(), CaptureOptions{JQL: "project=SYN", MaxIssues: 4, Fields: []string{"summary", "updated"}, Sections: []string{"comments"}, MaxComments: 200, Concurrency: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := r.Data.(snapshotManifest)
+	if r.Status != "ok" || !manifest.CaptureComplete {
+		t.Fatalf("multi-page capture: %+v", r)
+	}
+	records, err := session.loadRecords(context.Background(), manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if !record.Complete || len(record.Sections["comments"].Pages) != 2 {
+			t.Fatalf("lost worker progress: %+v", record)
+		}
+	}
+}
+
+func TestObservationBoundsCompareTimestamps(t *testing.T) {
+	first, last, err := observationBounds([]string{"2026-01-01T00:00:00.1Z", "2026-01-01T00:00:00.12Z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *first != "2026-01-01T00:00:00.1Z" || *last != "2026-01-01T00:00:00.12Z" {
+		t.Fatalf("bounds first=%s last=%s", *first, *last)
 	}
 }
 

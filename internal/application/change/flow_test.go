@@ -268,7 +268,7 @@ func newFlowRig(t *testing.T) *flowRig {
 					RequireMergeRequestURL: operation == "issue.transition" && rig.requireMergeRequestURL,
 				}, nil
 			},
-			approve: func(_ string, message, _ []byte) ([]byte, error) {
+			approve: func(_ context.Context, _ string, message, _ []byte) ([]byte, error) {
 				return ed25519.Sign(rig.privateKey, message), nil
 			},
 			verify: func(_ string, message, signature []byte) error {
@@ -330,6 +330,55 @@ func requireCode(t *testing.T, err error, code string) {
 	t.Helper()
 	if got := domain.AsError(err).Code; got != code {
 		t.Fatalf("error code = %s, want %s (error %v)", got, code, err)
+	}
+}
+
+func TestApprovalInterruptionKeepsPlanUnapproved(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code string
+		exit int
+	}{
+		{"interrupt", "INTERRUPTED", 130},
+		{"command deadline", "DEADLINE_EXCEEDED", 8},
+		{"plan expiry", "PRECONDITION_FAILED", 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newFlowRig(t)
+			if tc.name == "plan expiry" {
+				r.ttl = 40 * time.Millisecond
+			}
+			p, err := r.service.Plan(context.Background(), "comment.add", []byte(`{"issue":"APP-1","body":"review","format":"plain"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			timeout := 5 * time.Second
+			if tc.name == "command deadline" {
+				timeout = 150 * time.Millisecond
+			}
+			command, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			authority := r.service.authority
+			r.service.authority = func() (access, error) {
+				auth, err := authority()
+				auth.approve = func(input context.Context, _ string, _, _ []byte) ([]byte, error) {
+					if tc.name == "interrupt" {
+						cancel()
+					}
+					<-input.Done()
+					return nil, input.Err()
+				}
+				return auth, err
+			}
+			_, err = r.service.Approve(command, p.Ref)
+			if err == nil || domain.AsError(err).Code != tc.code || domain.AsError(err).Exit != tc.exit {
+				t.Fatalf("approve = %v, want %s/%d", err, tc.code, tc.exit)
+			}
+			record, err := r.store.Change(context.Background(), p.Ref, "flow")
+			if err != nil || record.State != "planned" || len(record.Approval) != 0 {
+				t.Fatalf("persisted state %q, approval length %d, err %v", record.State, len(record.Approval), err)
+			}
+		})
 	}
 }
 
@@ -659,6 +708,19 @@ func TestRuntimeChangeFlow(t *testing.T) {
 		}
 		if r.writeCount("comment") != 1 {
 			t.Fatalf("comment was duplicated: %d writes", r.writeCount("comment"))
+		}
+
+		beforeRevocation := len(r.requestsSince(0))
+		r.service.authority = func() (access, error) { return access{}, denied("site policy removed") }
+		_, err = r.service.Reconcile(context.Background(), p.Ref)
+		requireCode(t, err, "POLICY_DENIED")
+		recovery := domain.AsError(err).Recovery
+		if recovery["action"] != "change.show" || recovery["plan_ref"] != p.Ref || recovery["issue_id"] != "10001" {
+			t.Fatalf("missing read-only path for the original issue: %#v", recovery)
+		}
+		shown, err := r.service.Show(context.Background(), p.Ref)
+		if err != nil || shown["state"] != "outcome_unknown" || len(r.requestsSince(beforeRevocation)) != 0 {
+			t.Fatalf("local recovery after revocation: state %v, err %v", shown["state"], err)
 		}
 	})
 

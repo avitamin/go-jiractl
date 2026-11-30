@@ -109,6 +109,9 @@ func (s *Store) change(ctx context.Context, ref, profile string) (ChangeRecord, 
 }
 
 func (s *Store) ApproveChange(ctx context.Context, ref, profile string, plan, approval []byte) error {
+	if f := domain.ContextError(ctx.Err()); f != nil {
+		return f
+	}
 	if !validChangeIdentity(ref, profile) {
 		return invalidReference()
 	}
@@ -147,6 +150,9 @@ func (s *Store) ApproveChange(ctx context.Context, ref, profile string, plan, ap
 		return openError("approve_change", err)
 	} else if changed == 1 {
 		if err := tx.Commit(); err != nil {
+			if f := domain.ContextError(ctx.Err()); f != nil {
+				return f
+			}
 			return openError("approve_change", err)
 		}
 		return nil

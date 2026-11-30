@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"net/url"
 	"os"
@@ -27,11 +26,15 @@ var refPattern = regexp.MustCompile(`^[acsr]_[0-9a-f]{32}$`)
 var receiptPattern = regexp.MustCompile(`^r_[0-9a-f]{32}$`)
 
 type Store struct {
-	db        *sql.DB
-	root      string
-	blobs     string
-	quota     int64
-	retention time.Duration
+	db                    *sql.DB
+	root                  string
+	blobs                 string
+	quota                 int64
+	retention             time.Duration
+	runCheckpoints        bool
+	runCheckpointInitErr  error
+	blobAccounting        bool
+	blobAccountingInitErr error
 }
 
 func Open(root string, quota int64) (*Store, error) {
@@ -99,11 +102,35 @@ func Open(root string, quota int64) (*Store, error) {
 		db.Close()
 		return nil, openError("initialize_pins", err)
 	}
-	if err := initializeChanges(db); err != nil {
+	runInitErr := initializeRunCheckpoints(db)
+	if runInitErr != nil && !isReadOnlyStorage(runInitErr) {
 		db.Close()
-		return nil, err
+		return nil, runInitErr
 	}
-	return &Store{db: db, root: abs, blobs: blobs, quota: quota, retention: 7 * 24 * time.Hour}, nil
+	accountingInitErr := initializeBlobAccounting(db, abs, blobs)
+	if accountingInitErr != nil && !isReadOnlyStorage(accountingInitErr) {
+		db.Close()
+		return nil, accountingInitErr
+	}
+	if err := initializeChanges(db); err != nil {
+		if !isReadOnlyStorage(err) {
+			db.Close()
+			return nil, err
+		}
+	}
+	return &Store{
+		db: db, root: abs, blobs: blobs, quota: quota, retention: 7 * 24 * time.Hour,
+		runCheckpoints: runInitErr == nil, runCheckpointInitErr: runInitErr,
+		blobAccounting: accountingInitErr == nil, blobAccountingInitErr: accountingInitErr,
+	}, nil
+}
+
+// Root returns the absolute private state directory owned by this store.
+func (s *Store) Root() string {
+	if s == nil {
+		return ""
+	}
+	return s.root
 }
 
 const storageRecovery = `state_dir="$(mktemp -d /tmp/jiractl-state.XXXXXX)" && export XDG_STATE_HOME="$state_dir"`
@@ -129,6 +156,9 @@ func checkPrivatePath(path string, directory bool) error {
 
 // Keep raw filesystem/SQLite messages and paths out of the public envelope.
 func openError(operation string, cause error) *domain.Error {
+	if f := domain.ContextError(cause); f != nil {
+		return f
+	}
 	var typed *domain.Error
 	if errors.As(cause, &typed) {
 		return typed
@@ -162,6 +192,11 @@ func openError(operation string, cause error) *domain.Error {
 		"note": "Select a writable private state directory, then rerun the original read. Existing references remain in the original store; a new directory does not migrate them.",
 	}
 	return f
+}
+
+func isReadOnlyStorage(err error) bool {
+	var failure *domain.Error
+	return errors.As(err, &failure) && failure.Code == "STORAGE_ERROR" && failure.Details["reason"] == "read_only_filesystem"
 }
 
 func (s *Store) SetRetentionDays(days int) {
@@ -233,62 +268,67 @@ func (s *Store) SaveWithRef(ctx context.Context, prefix string, ns domain.Namesp
 }
 
 func (s *Store) Get(ctx context.Context, ref string, ns domain.Namespace) ([]byte, domain.Meta, error) {
-	var (
-		sha, kind, baseURL, profile, principal, schema string
-		metaJSON                                       []byte
-		nsKind                                         string
-		declaredBytes                                  int64
-	)
+	data, meta, _, err := s.readRecord(ctx, ref, ns)
+	return data, meta, err
+}
+
+// Resolve manifest metadata, row-backed checkpoints and legacy blobs against
+// one SQLite snapshot, including while another process migrates or prunes a run.
+func (s *Store) readRecord(ctx context.Context, ref string, ns domain.Namespace) ([]byte, domain.Meta, string, error) {
 	if !refPattern.MatchString(ref) {
-		return nil, domain.Meta{}, invalidReference()
+		return nil, domain.Meta{}, "", invalidReference()
 	}
-	var expiresAt int64
-	err := s.db.QueryRowContext(ctx, `SELECT sha256, kind, bytes, ns_kind, base_url, profile, principal, schema_version, meta_json, expires_at FROM artifacts WHERE ref=?`, ref).
-		Scan(&sha, &kind, &declaredBytes, &nsKind, &baseURL, &profile, &principal, &schema, &metaJSON, &expiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, domain.Meta{}, invalidReference()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, domain.Meta{}, "", openError("read_manifest", err)
+	}
+	defer tx.Rollback()
+
+	const columns = "SELECT a.sha256,a.bytes,a.ns_kind,a.base_url,a.profile,a.principal,a.schema_version,a.meta_json,a.expires_at,"
+	query := columns + "NULL,NULL FROM artifacts a WHERE a.ref=?"
+	if ref[0] == 'r' && s.runCheckpoints {
+		query = columns + "c.data,c.revision FROM artifacts a LEFT JOIN run_checkpoints c ON c.ref=a.ref WHERE a.ref=?"
+	}
+	var sha string
+	var stored domain.Namespace
+	var declaredBytes, expiresAt int64
+	var data, metaJSON []byte
+	var checkpointRev sql.NullString
+	err = tx.QueryRowContext(ctx, query, ref).Scan(&sha, &declaredBytes, &stored.Kind, &stored.BaseURL, &stored.Profile,
+		&stored.Principal, &stored.SchemaVersion, &metaJSON, &expiresAt, &data, &checkpointRev)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !namespaceMatches(ref[0], stored, ns) {
+		return nil, domain.Meta{}, "", invalidReference()
 	}
 	if err != nil {
-		return nil, domain.Meta{}, storageError("cannot read manifest")
+		return nil, domain.Meta{}, "", openError("read_manifest", err)
 	}
-	stored := domain.Namespace{Kind: nsKind, BaseURL: baseURL, Profile: profile, Principal: principal, SchemaVersion: schema}
-	if !namespaceMatches(ref[0], stored, ns) {
-		return nil, domain.Meta{}, invalidReference()
+	if err := checkRetention(ctx, tx, ref, expiresAt); err != nil {
+		return nil, domain.Meta{}, "", err
 	}
-	if expiresAt != 0 && time.Now().Unix() >= expiresAt {
-		pinned, err := s.pinned(ctx, ref)
+	revision := checkpointRev.String
+	if !checkpointRev.Valid {
+		revision = sha
+		path := filepath.Join(s.blobs, sha)
+		if !within(s.blobs, path) {
+			return nil, domain.Meta{}, "", invalidReference()
+		}
+		if err := checkPrivatePath(path, false); err != nil {
+			return nil, domain.Meta{}, "", err
+		}
+		data, err = os.ReadFile(path)
 		if err != nil {
-			return nil, domain.Meta{}, err
+			return nil, domain.Meta{}, "", openError("read_blob", err)
 		}
-		if !pinned {
-			return nil, domain.Meta{}, invalidReference()
-		}
-	}
-	path := filepath.Join(s.blobs, sha)
-	if !within(s.blobs, path) {
-		return nil, domain.Meta{}, invalidReference()
-	}
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, domain.Meta{}, storageError("artifact blob is unavailable")
-	}
-	if err := checkPrivatePath(path, false); err != nil {
-		return nil, domain.Meta{}, err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, domain.Meta{}, storageError("cannot read artifact blob")
 	}
 	sum := sha256.Sum256(data)
 	if int64(len(data)) != declaredBytes || hex.EncodeToString(sum[:]) != sha {
-		return nil, domain.Meta{}, storageError("artifact checksum mismatch")
+		return nil, domain.Meta{}, "", storageError("artifact checksum mismatch")
 	}
 	var meta domain.Meta
-	if err := json.Unmarshal(metaJSON, &meta); err != nil {
-		return nil, domain.Meta{}, storageError("artifact metadata is invalid")
+	if json.Unmarshal(metaJSON, &meta) != nil {
+		return nil, domain.Meta{}, "", storageError("artifact metadata is invalid")
 	}
-	_ = kind
-	return data, meta, nil
+	return data, meta, revision, nil
 }
 
 func (s *Store) Load(ctx context.Context, ref string, ns domain.Namespace, out any) error {
@@ -306,49 +346,12 @@ func (s *Store) Update(ctx context.Context, ref string, ns domain.Namespace, val
 	if !receiptPattern.MatchString(ref) {
 		return invalidReference()
 	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return storageError("record is not valid JSON")
-	}
-	if _, _, err = s.Get(ctx, ref, ns); err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return openError("update_manifest", err)
-	}
-	defer tx.Rollback()
-	var oldBytes, used int64
-	if err = tx.QueryRowContext(ctx, `SELECT bytes FROM artifacts WHERE ref=?`, ref).Scan(&oldBytes); err != nil {
-		return openError("update_manifest", err)
-	}
-	if err = tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(bytes),0) FROM artifacts`).Scan(&used); err != nil {
-		return storageError("cannot check quota")
-	}
-	if !fitsQuota(s.quota, used-oldBytes, int64(len(data))) {
-		return storageError("artifact quota exceeded")
-	}
-	if err := s.checkPhysicalQuota(data); err != nil {
-		return err
-	}
-	sha, err := s.publish(data)
+	_, _, revision, err := s.readRecord(ctx, ref, ns)
 	if err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE artifacts SET sha256=?, bytes=? WHERE ref=?`, sha, len(data), ref)
-	if err != nil {
-		return openError("update_manifest", err)
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return invalidReference()
-	}
-	if err := replacePins(ctx, tx, ref, data); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return openError("update_manifest", err)
-	}
-	return nil
+	_, err = s.UpdateRun(ctx, ref, ns, revision, value)
+	return err
 }
 
 func (s *Store) put(ctx context.Context, prefix string, ns domain.Namespace, data []byte, meta domain.Meta) (domain.Artifact, error) {
@@ -358,10 +361,6 @@ func (s *Store) put(ctx context.Context, prefix string, ns domain.Namespace, dat
 func (s *Store) putRef(ctx context.Context, prefix string, ns domain.Namespace, data []byte, meta domain.Meta, fixedRef string) (domain.Artifact, error) {
 	if err := validateWriteNamespace(ns); err != nil {
 		return domain.Artifact{}, err
-	}
-	metaJSON, err := json.Marshal(meta)
-	if err != nil {
-		return domain.Artifact{}, storageError("artifact metadata is invalid")
 	}
 	for attempts := 0; attempts < 4; attempts++ {
 		ref, err := newRef(prefix)
@@ -375,46 +374,72 @@ func (s *Store) putRef(ctx context.Context, prefix string, ns domain.Namespace, 
 		if err != nil {
 			return domain.Artifact{}, openError("update_manifest", err)
 		}
-		var used int64
-		err = tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(bytes),0) FROM artifacts`).Scan(&used)
-		if err == nil && !fitsQuota(s.quota, used, int64(len(data))) {
-			tx.Rollback()
-			return domain.Artifact{}, storageError("artifact quota exceeded")
+		expiresAt := int64(0)
+		if prefix == "c" {
+			expiresAt = time.Now().Add(15 * time.Minute).Unix()
 		}
-		var sha string
-		if err == nil {
-			err = s.checkPhysicalQuota(data)
+		if prefix == "a" || prefix == "s" {
+			expiresAt = time.Now().Add(s.retention).Unix()
 		}
-		if err == nil {
-			sha, err = s.publish(data)
-		}
-		if err == nil {
-			expiresAt := int64(0)
-			if prefix == "c" {
-				expiresAt = time.Now().Add(15 * time.Minute).Unix()
-			}
-			if prefix == "a" || prefix == "s" {
-				expiresAt = time.Now().Add(s.retention).Unix()
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO artifacts(ref,kind,sha256,bytes,ns_kind,base_url,profile,principal,schema_version,meta_json,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-				ref, "json", sha, len(data), ns.Kind, ns.BaseURL, ns.Profile, ns.Principal, ns.SchemaVersion, metaJSON, expiresAt)
-			if err == nil {
-				err = replacePins(ctx, tx, ref, data)
-			}
-		}
+		a, physicalMayChange, err := s.putRefTx(ctx, tx, prefix, ref, ns, data, meta, expiresAt)
 		if err == nil {
 			err = tx.Commit()
 		} else {
 			tx.Rollback()
 		}
-		if err == nil {
-			return domain.Artifact{Ref: ref, Kind: "json", Bytes: int64(len(data)), SHA256: sha}, nil
+		if physicalMayChange && err != nil {
+			if reconcileErr := s.reconcilePhysicalUsage(context.WithoutCancel(ctx)); reconcileErr != nil {
+				return domain.Artifact{}, reconcileErr
+			}
 		}
-		if fixedRef != "" || !strings.Contains(err.Error(), "UNIQUE constraint") {
+		if err == nil {
+			return a, nil
+		}
+		if fixedRef != "" || !isUniqueConstraint(err) {
 			return domain.Artifact{}, openError("update_manifest", err)
 		}
 	}
 	return domain.Artifact{}, storageError("artifact reference collision")
+}
+
+// putRefTx publishes and inserts one immutable record under an existing
+// immediate transaction. Callers must rollback and reconcile physical usage
+// when physicalMayChange is true and a later operation or commit fails.
+func (s *Store) putRefTx(ctx context.Context, tx *sql.Tx, prefix, ref string, ns domain.Namespace, data []byte, meta domain.Meta, expiresAt int64) (domain.Artifact, bool, error) {
+	if !strings.HasPrefix(ref, prefix+"_") {
+		return domain.Artifact{}, false, invalidReference()
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return domain.Artifact{}, false, storageError("artifact metadata is invalid")
+	}
+	var used int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(bytes),0) FROM artifacts`).Scan(&used); err != nil {
+		return domain.Artifact{}, false, storageError("cannot check quota")
+	}
+	if !fitsQuota(s.quota, used, int64(len(data))) {
+		return domain.Artifact{}, false, storageError("artifact quota exceeded")
+	}
+	additional, generation, err := s.checkPhysicalQuota(ctx, tx, data)
+	if err != nil {
+		return domain.Artifact{}, false, err
+	}
+	physicalMayChange := generation != ""
+	sha, err := s.publish(data)
+	if err != nil {
+		return domain.Artifact{}, physicalMayChange, err
+	}
+	if err := updatePhysicalUsage(ctx, tx, additional, generation); err != nil {
+		return domain.Artifact{}, physicalMayChange, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO artifacts(ref,kind,sha256,bytes,ns_kind,base_url,profile,principal,schema_version,meta_json,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		ref, "json", sha, len(data), ns.Kind, ns.BaseURL, ns.Profile, ns.Principal, ns.SchemaVersion, metaJSON, expiresAt); err != nil {
+		return domain.Artifact{}, physicalMayChange, err
+	}
+	if err := replacePins(ctx, tx, ref, data); err != nil {
+		return domain.Artifact{}, physicalMayChange, err
+	}
+	return domain.Artifact{Ref: ref, Kind: "json", Bytes: int64(len(data)), SHA256: sha}, physicalMayChange, nil
 }
 
 func replacePins(ctx context.Context, tx *sql.Tx, ref string, data []byte) error {
@@ -452,55 +477,85 @@ func replacePins(ctx context.Context, tx *sql.Tx, ref string, data []byte) error
 	return nil
 }
 
-func (s *Store) pinned(ctx context.Context, ref string) (bool, error) {
+func checkRetention(ctx context.Context, tx *sql.Tx, ref string, expiresAt int64) error {
+	now := time.Now().Unix()
+	if expiresAt == 0 || now < expiresAt {
+		return nil
+	}
 	var count int
-	err := s.db.QueryRowContext(ctx, `WITH RECURSIVE live(ref) AS (
+	err := tx.QueryRowContext(ctx, `WITH RECURSIVE live(ref) AS (
  SELECT ref FROM artifacts WHERE expires_at=0 OR expires_at>?
  UNION SELECT pins.child FROM pins JOIN live ON pins.owner=live.ref
-) SELECT COUNT(*) FROM live WHERE ref=?`, time.Now().Unix(), ref).Scan(&count)
+) SELECT COUNT(*) FROM live WHERE ref=?`, now, ref).Scan(&count)
 	if err != nil {
-		return false, storageError("cannot inspect pins")
+		return openError("inspect_pins", err)
 	}
-	return count > 0, nil
+	if count == 0 {
+		return invalidReference()
+	}
+	return nil
 }
 
 // PrunePreview never deletes data. Referenced payloads remain protected.
 func (s *Store) PrunePreview(ctx context.Context) (map[string]any, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT ref,bytes FROM artifacts WHERE expires_at>0 AND expires_at<=?`, time.Now().Unix())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil && isReadOnlyStorage(openError("lock_retention", err)) {
+		tx, err = s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	}
 	if err != nil {
-		return nil, storageError("cannot inspect retention")
+		return nil, openError("lock_retention", err)
 	}
-	type candidate struct {
-		ref   string
-		bytes int64
-	}
-	var candidates []candidate
-	for rows.Next() {
-		var c candidate
-		if err := rows.Scan(&c.ref, &c.bytes); err != nil {
-			rows.Close()
-			return nil, storageError("cannot inspect retention")
-		}
-		candidates = append(candidates, c)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, storageError("cannot inspect retention")
-	}
-	count := 0
+	defer tx.Rollback()
+	var count int
 	var size int64
-	for _, c := range candidates {
-		pinned, err := s.pinned(ctx, c.ref)
-		if err != nil {
-			return nil, err
+	now := time.Now().Unix()
+	err = tx.QueryRowContext(ctx, `WITH RECURSIVE live(ref) AS (
+ SELECT ref FROM artifacts WHERE expires_at=0 OR expires_at>?
+ UNION SELECT pins.child FROM pins JOIN live ON pins.owner=live.ref
+) SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM artifacts
+ WHERE expires_at>0 AND expires_at<=? AND ref NOT IN (SELECT ref FROM live)`, now, now).Scan(&count, &size)
+	if err != nil {
+		return nil, storageError("cannot inspect retention")
+	}
+	entries, err := os.ReadDir(s.blobs)
+	if err != nil {
+		return nil, storageError("cannot inspect orphan blobs")
+	}
+	temporaryFiles, orphanBlobs := 0, 0
+	var temporaryBytes, orphanBytes int64
+	blobRefs := "SELECT COUNT(*) FROM artifacts WHERE sha256=?"
+	if s.runCheckpoints {
+		blobRefs = "SELECT COUNT(*) FROM artifacts a LEFT JOIN run_checkpoints c ON c.ref=a.ref WHERE a.sha256=? AND c.ref IS NULL"
+	}
+	for _, entry := range entries {
+		isTemp := publishTempName.MatchString(entry.Name())
+		isBlob := blobName.MatchString(entry.Name())
+		if !isTemp && !isBlob {
+			continue
 		}
-		if !pinned {
-			count++
-			size += c.bytes
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, storageError("unsafe orphan blob")
+		}
+		if isTemp {
+			temporaryFiles++
+			temporaryBytes += info.Size()
+			continue
+		}
+		var referenced int
+		if err := tx.QueryRowContext(ctx, blobRefs, entry.Name()).Scan(&referenced); err != nil {
+			return nil, storageError("cannot inspect orphan blobs")
+		}
+		if referenced == 0 {
+			orphanBlobs++
+			orphanBytes += info.Size()
 		}
 	}
-	return map[string]any{"apply": false, "eligible_refs": count, "logical_bytes": size, "cleanup_implemented": true}, nil
+	return map[string]any{
+		"apply": false, "eligible_refs": count, "logical_bytes": size, "cleanup_implemented": true,
+		"temporary_files": temporaryFiles, "temporary_bytes": temporaryBytes,
+		"orphan_blobs": orphanBlobs, "orphan_bytes": orphanBytes,
+	}, nil
 }
 
 func (s *Store) publish(data []byte) (string, error) {
@@ -558,32 +613,37 @@ func (s *Store) publish(data []byte) (string, error) {
 
 // Called under the SQLite immediate write transaction, so concurrent writers
 // cannot reserve the same free capacity. Retained orphan/temp bytes count too.
-func (s *Store) checkPhysicalQuota(data []byte) error {
-	entries, err := os.ReadDir(s.blobs)
-	if err != nil {
-		return storageError("cannot inspect blob usage")
+func (s *Store) checkPhysicalQuota(ctx context.Context, tx *sql.Tx, data []byte) (int64, string, error) {
+	if err := s.ensurePhysicalUsage(ctx, tx); err != nil {
+		return 0, "", err
 	}
 	sum := sha256.Sum256(data)
 	target := hex.EncodeToString(sum[:])
 	additional := int64(len(data))
+	info, err := os.Lstat(filepath.Join(s.blobs, target))
+	if err == nil {
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return 0, "", storageError("unsafe artifact blob")
+		}
+		additional = 0
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return 0, "", storageError("cannot inspect artifact blob")
+	}
 	var used int64
-	for _, entry := range entries {
-		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			return storageError("unsafe blob entry")
-		}
-		if info.Size() > s.quota-used {
-			return storageError("artifact quota exceeded")
-		}
-		used += info.Size()
-		if entry.Name() == target {
-			additional = 0
-		}
+	if err := tx.QueryRowContext(ctx, `SELECT physical_bytes FROM store_stats WHERE singleton=1`).Scan(&used); err != nil {
+		return 0, "", storageError("cannot inspect blob usage")
 	}
 	if !fitsQuota(s.quota, used, additional) {
-		return storageError("artifact quota exceeded")
+		return 0, "", storageError("artifact quota exceeded")
 	}
-	return nil
+	if additional == 0 {
+		return 0, "", nil
+	}
+	generation, err := s.advanceBlobGeneration()
+	if err != nil {
+		return 0, "", err
+	}
+	return additional, generation, nil
 }
 
 func validateNamespace(ns domain.Namespace) error {
@@ -629,9 +689,7 @@ func newRef(prefix string) (string, error) {
 
 func randomHex(n int) string {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("fallback-%x", sha256.Sum256([]byte(fmt.Sprint(os.Getpid()))))
-	}
+	rand.Read(b) // crypto/rand.Read always fills the buffer.
 	return hex.EncodeToString(b)
 }
 

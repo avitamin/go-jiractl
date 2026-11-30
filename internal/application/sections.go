@@ -14,12 +14,17 @@ type sectionCursor struct {
 	Kind    string
 	ID      string
 	Section string
+	Query   *string
 	Offset  int
 	Limit   int
 	Items   []json.RawMessage
 }
 
 func (s *Session) Section(ctx context.Context, id, section string, limit int, cursor string) (domain.Response, error) {
+	return s.section(ctx, id, section, limit, cursor, false)
+}
+
+func (s *Session) section(ctx context.Context, id, section string, limit int, cursor string, restrictLimit bool) (domain.Response, error) {
 	if section == "description" {
 		r, err := s.Get(ctx, id, []string{"description"})
 		if err != nil {
@@ -39,14 +44,22 @@ func (s *Session) Section(ctx context.Context, id, section string, limit int, cu
 	}
 	c := sectionCursor{Kind: "section", ID: id, Section: section, Limit: limit}
 	if cursor != "" {
+		if !validCursorRef(cursor) {
+			return domain.Response{}, domain.Failure("INVALID_REFERENCE", "section cursor mismatch", 11)
+		}
 		if err := s.RequireStore(); err != nil {
 			return domain.Response{}, err
 		}
+		c = sectionCursor{}
 		if err := s.Store.Load(ctx, cursor, s.Namespace, &c); err != nil {
 			return domain.Response{}, err
 		}
-		if c.Kind != "section" || c.ID != id || c.Section != section {
+		collectionCursorValid := c.Section == "comments" && c.Items == nil || (c.Section == "links" || c.Section == "attachments") && c.Items != nil && c.Offset <= len(c.Items)
+		if c.Kind != "section" || c.ID == "" || c.ID != id || c.Section != section || c.Query != nil || c.Offset < 0 || c.Limit < 1 || c.Limit > 100 || !collectionCursorValid {
 			return domain.Response{}, domain.Failure("INVALID_REFERENCE", "section cursor mismatch", 11)
+		}
+		if restrictLimit && limit > 0 && limit < c.Limit {
+			c.Limit = limit
 		}
 	}
 	// Resolve identity separately; embedded comment arrays are never treated as complete.
@@ -139,15 +152,19 @@ func (s *Session) Section(ctx context.Context, id, section string, limit int, cu
 }
 
 func (s *Session) FieldSearch(ctx context.Context, query string, limit int, cursor string) (domain.Response, error) {
-	c := sectionCursor{Kind: "fields", Limit: limit}
+	c := sectionCursor{Kind: "fields", Query: &query, Limit: limit}
 	if cursor != "" {
+		if !validCursorRef(cursor) {
+			return domain.Response{}, domain.Failure("INVALID_REFERENCE", "field cursor mismatch", 11)
+		}
 		if err := s.RequireStore(); err != nil {
 			return domain.Response{}, err
 		}
+		c = sectionCursor{}
 		if err := s.Store.Load(ctx, cursor, s.Namespace, &c); err != nil {
 			return domain.Response{}, err
 		}
-		if c.Kind != "fields" {
+		if c.Kind != "fields" || c.Query == nil || c.ID != "" || c.Section != "" || c.Items == nil || c.Offset < 0 || c.Offset > len(c.Items) || c.Limit < 1 || c.Limit > 100 {
 			return domain.Response{}, domain.Failure("INVALID_REFERENCE", "field cursor mismatch", 11)
 		}
 	} else {

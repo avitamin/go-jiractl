@@ -7,13 +7,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +25,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/avitamin/go-jiractl/internal/domain"
 	"github.com/avitamin/go-jiractl/internal/testjira"
 )
 
@@ -79,6 +84,35 @@ func TestBasicSubprocessE2E(t *testing.T) {
 			}
 		}
 		assertJournal(t, journal)
+	})
+
+	t.Run("describe artifact with a configured Jira profile", func(t *testing.T) {
+		before := len(server.Journal().Records)
+		described := h.runWithBudget(t, 0, 1024, "describe", "issue.get", "--section", "output").require(t, 0, "describe", "ok", 1024)
+		if described.Artifact == nil {
+			t.Fatal("expected the output schema to be available by reference")
+		}
+		ref := described.Artifact.Ref
+		read := h.run(t, 0, "artifact", "read", ref, "--pointer", "/data_model").require(t, 0, "artifact.read", "ok", 8192)
+		var model string
+		decodeData(t, read, &model)
+		if model != "Issue" {
+			t.Fatalf("data_model = %q", model)
+		}
+		if runtime.GOOS == "linux" {
+			target := filepath.Join(h.caseDir, "issue-output.json")
+			h.run(t, 0, "artifact", "export", ref, "--out", target).require(t, 0, "artifact.export", "ok", 8192)
+			data, err := os.ReadFile(target)
+			var exported struct {
+				DataModel string `json:"data_model"`
+			}
+			if err != nil || json.Unmarshal(data, &exported) != nil || exported.DataModel != model {
+				t.Fatalf("export did not match the description: %v", err)
+			}
+		}
+		if len(server.Journal().Records) != before {
+			t.Fatal("offline artifact commands contacted Jira")
+		}
 	})
 
 	t.Run("doctor probe", func(t *testing.T) {
@@ -346,6 +380,51 @@ func TestSafeCredentialAndTrustFailures(t *testing.T) {
 		h.assertNoToken(t, token)
 	})
 
+}
+
+func TestInterruptedHTTPReadReturns130(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sending os.Interrupt to a child requires POSIX signals")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	requested := make(chan struct{}, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case requested <- struct{}{}:
+		case <-ctx.Done():
+		}
+		select {
+		case <-r.Context().Done():
+		case <-ctx.Done():
+		}
+	}))
+	defer server.Close()
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	h := newHarness(t, server.URL, ca, syntheticToken(t))
+	cmd := exec.CommandContext(ctx, binaryPath, "--config", h.config, "--profile", "e2e", "issue", "get", "SYN-1")
+	cmd.Env = []string{"XDG_STATE_HOME=" + h.stateDir, "SYNTHETIC_PAT=" + h.token}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-requested:
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		_ = cmd.Wait()
+		t.Fatal("the client did not reach the synthetic Jira server")
+	}
+	err := cmd.Wait()
+	result := commandResult{stdout: stdout.Bytes(), stderr: stderr.Bytes(), exit: exitCode(err), err: err}
+	result.require(t, 130, "issue.get", "error", 8192)
+	var response domain.Response
+	if json.Unmarshal(result.stdout, &response) != nil || response.Error == nil || response.Error.Code != "INTERRUPTED" {
+		t.Fatal("expected an INTERRUPTED envelope")
+	}
 }
 
 type harness struct {

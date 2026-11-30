@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -78,6 +79,7 @@ type snapshotRun struct {
 	Members           []snapshotMember     `json:"members"`
 	ProcessedKeys     []string             `json:"processed_keys,omitempty"`
 	Records           map[string]runRecord `json:"records"`
+	SelectionErrors   []snapshotError      `json:"selection_errors,omitempty"`
 	SearchCursor      string               `json:"search_cursor,omitempty"`
 	SelectionComplete bool                 `json:"selection_complete"`
 	LimitedBy         string               `json:"limited_by"`
@@ -137,14 +139,18 @@ func (s *Session) Capture(ctx context.Context, opts CaptureOptions) (domain.Resp
 	}
 	run := snapshotRun{Version: 1, Options: opts, InputRef: inputArtifact.Ref, InputSHA256: inputArtifact.SHA256,
 		Records: map[string]runRecord{}, LimitedBy: "none", StartedAt: now()}
-	runRef, err := s.Store.Save(ctx, "r", s.Namespace, &run)
+	runRef, revision, err := s.Store.CreateRun(ctx, s.Namespace, &run)
 	if err != nil {
 		return domain.Response{}, err
 	}
-	if err := s.enumerate(ctx, runRef, &run); err != nil {
+	if err := s.enumerate(ctx, runRef, &revision, &run); err != nil {
 		return domain.Response{}, checkpointError(err, runRef)
 	}
-	return s.continueCapture(ctx, runRef, &run)
+	r, err := s.continueCapture(ctx, runRef, &revision, &run)
+	if err != nil {
+		return domain.Response{}, checkpointError(err, runRef)
+	}
+	return r, nil
 }
 
 func validateCapture(opts CaptureOptions) error {
@@ -162,12 +168,13 @@ func validateCapture(opts CaptureOptions) error {
 	return nil
 }
 
-func (s *Session) enumerate(ctx context.Context, runRef string, run *snapshotRun) error {
+func (s *Session) enumerate(ctx context.Context, runRef string, revision *string, run *snapshotRun) error {
 	if run.MembershipRef != "" {
 		return nil
 	}
 	if run.Options.JQL != "" {
 		for len(run.Members) < run.Options.MaxIssues {
+			remaining := run.Options.MaxIssues - len(run.Members)
 			r, err := s.Search(ctx, run.Options.JQL, run.Options.Fields, min(100, run.Options.MaxIssues-len(run.Members)), run.SearchCursor)
 			if err != nil {
 				return err
@@ -181,6 +188,16 @@ func (s *Session) enumerate(ctx context.Context, runRef string, run *snapshotRun
 				return domain.Failure("INTERNAL_ERROR", "invalid search items", 70)
 			}
 			seen := memberIDs(run.Members)
+			newMembers := 0
+			pageSeen := maps.Clone(seen)
+			for _, issue := range items {
+				id, _ := issueIdentity(issue)
+				if id != "" && !pageSeen[id] {
+					newMembers++
+					pageSeen[id] = true
+				}
+			}
+			pageTruncated := newMembers > remaining
 			for _, issue := range items {
 				if len(run.Members) >= run.Options.MaxIssues {
 					break
@@ -198,8 +215,15 @@ func (s *Session) enumerate(ctx context.Context, runRef string, run *snapshotRun
 			if r.Meta.Pagination != nil && r.Meta.Pagination.NextCursor != nil {
 				run.SearchCursor = *r.Meta.Pagination.NextCursor
 			}
-			if err := s.Store.Update(ctx, runRef, s.Namespace, run); err != nil {
+			if pageTruncated {
+				run.SearchCursor = ""
+				run.SelectionComplete, run.LimitedBy = false, "user"
+			}
+			if err := s.updateRun(ctx, runRef, revision, run); err != nil {
 				return err
+			}
+			if pageTruncated {
+				break
 			}
 			if run.SearchCursor == "" {
 				run.SelectionComplete, run.LimitedBy = r.Status == "ok", "none"
@@ -214,6 +238,11 @@ func (s *Session) enumerate(ctx context.Context, runRef string, run *snapshotRun
 		}
 	} else {
 		seenInput := map[string]bool{}
+		processedInput := map[string]bool{}
+		for _, id := range run.ProcessedKeys {
+			processedInput[id] = true
+		}
+		knownIDs := memberIDs(run.Members)
 		uniqueInputs := make([]string, 0, len(run.Options.Keys))
 		for _, id := range run.Options.Keys {
 			if !seenInput[id] {
@@ -221,8 +250,8 @@ func (s *Session) enumerate(ctx context.Context, runRef string, run *snapshotRun
 				uniqueInputs = append(uniqueInputs, id)
 			}
 		}
-		for _, id := range run.Options.Keys {
-			if slices.Contains(run.ProcessedKeys, id) {
+		for _, id := range uniqueInputs {
+			if processedInput[id] {
 				continue
 			}
 			if len(run.Members) >= run.Options.MaxIssues {
@@ -230,8 +259,16 @@ func (s *Session) enumerate(ctx context.Context, runRef string, run *snapshotRun
 			}
 			r, err := s.Get(ctx, id, run.Options.Fields)
 			if err != nil {
-				if updateErr := s.Store.Update(ctx, runRef, s.Namespace, run); updateErr != nil {
-					return updateErr
+				if domain.AsError(err).Code == "NOT_FOUND_OR_NOT_VISIBLE" {
+					run.ProcessedKeys = append(run.ProcessedKeys, id)
+					processedInput[id] = true
+					selectionError := snapshotErr(err)
+					selectionError.Message = "input key or ID is not found or visible: " + id
+					run.SelectionErrors = append(run.SelectionErrors, selectionError)
+					if updateErr := s.updateRun(ctx, runRef, revision, run); updateErr != nil {
+						return updateErr
+					}
+					continue
 				}
 				return err
 			}
@@ -240,18 +277,22 @@ func (s *Session) enumerate(ctx context.Context, runRef string, run *snapshotRun
 			if actualID == "" {
 				return domain.Failure("TRANSPORT_FAILED", "issue response has no immutable id", 8)
 			}
-			if !memberIDs(run.Members)[actualID] {
+			if !knownIDs[actualID] {
 				b, _ := json.Marshal(issue)
 				run.Members = append(run.Members, snapshotMember{ID: actualID, Key: key, Cached: b, FieldStates: fieldStates(issue, run.Options.Fields, r.Meta.FieldStates), ObservedAt: r.Meta.ObservedAt})
+				knownIDs[actualID] = true
 			}
 			run.ProcessedKeys = append(run.ProcessedKeys, id)
-			if err := s.Store.Update(ctx, runRef, s.Namespace, run); err != nil {
+			processedInput[id] = true
+			if err := s.updateRun(ctx, runRef, revision, run); err != nil {
 				return err
 			}
 		}
-		run.SelectionComplete, run.LimitedBy = len(run.ProcessedKeys) == len(uniqueInputs), "none"
-		if !run.SelectionComplete {
+		run.SelectionComplete, run.LimitedBy = len(run.ProcessedKeys) == len(uniqueInputs) && len(run.SelectionErrors) == 0, "none"
+		if len(run.ProcessedKeys) < len(uniqueInputs) {
 			run.LimitedBy = "user"
+		} else if len(run.SelectionErrors) > 0 {
+			run.LimitedBy = "source"
 		}
 	}
 	ids := make([]string, 0, len(run.Members))
@@ -263,28 +304,31 @@ func (s *Session) enumerate(ctx context.Context, runRef string, run *snapshotRun
 		return err
 	}
 	run.MembershipRef, run.MembershipSHA256, run.SearchCursor = membership.Ref, membership.SHA256, ""
-	return s.Store.Update(ctx, runRef, s.Namespace, run)
+	return s.updateRun(ctx, runRef, revision, run)
 }
 
 func (s *Session) Resume(ctx context.Context, runRef string) (domain.Response, error) {
 	var run snapshotRun
-	if err := s.Store.Load(ctx, runRef, s.Namespace, &run); err != nil {
+	revision, err := s.Store.LoadRun(ctx, runRef, s.Namespace, &run)
+	if err != nil {
 		return domain.Response{}, err
 	}
 	if run.Version != 1 {
 		return domain.Response{}, domain.Failure("INVALID_REFERENCE", "unsupported snapshot run", 11)
 	}
-	if err := s.enumerate(ctx, runRef, &run); err != nil {
+	if err := s.enumerate(ctx, runRef, &revision, &run); err != nil {
 		return domain.Response{}, checkpointError(err, runRef)
 	}
-	r, err := s.continueCapture(ctx, runRef, &run)
+	r, err := s.continueCapture(ctx, runRef, &revision, &run)
 	if err == nil {
 		r.Command = "snapshot.resume"
+	} else {
+		err = checkpointError(err, runRef)
 	}
 	return r, err
 }
 
-func (s *Session) continueCapture(ctx context.Context, runRef string, run *snapshotRun) (domain.Response, error) {
+func (s *Session) continueCapture(ctx context.Context, runRef string, revision *string, run *snapshotRun) (domain.Response, error) {
 	type result struct {
 		member snapshotMember
 		record runRecord
@@ -312,7 +356,7 @@ func (s *Session) continueCapture(ctx context.Context, runRef string, run *snaps
 			defer wg.Done()
 			for member := range jobs {
 				stateMu.Lock()
-				rr := run.Records[member.ID]
+				rr := cloneRunRecord(run.Records[member.ID])
 				stateMu.Unlock()
 				if rr.NextCursor == nil {
 					rr.NextCursor = map[string]string{}
@@ -320,7 +364,7 @@ func (s *Session) continueCapture(ctx context.Context, runRef string, run *snaps
 				if rr.SectionCounts == nil {
 					rr.SectionCounts = map[string]int{}
 				}
-				err := s.captureIssue(workCtx, runRef, run, member, &rr, &stateMu)
+				err := s.captureIssue(workCtx, runRef, revision, run, member, &rr, &stateMu)
 				results <- result{member: member, record: rr, err: err}
 			}
 		}()
@@ -334,7 +378,7 @@ func (s *Session) continueCapture(ctx context.Context, runRef string, run *snaps
 	for completed := range results {
 		if completed.err != nil && workCtx.Err() == nil {
 			typed := domain.AsError(completed.err)
-			if typed.Exit == 11 || typed.Exit == 70 {
+			if typed.Exit == 7 || typed.Exit == 11 || typed.Exit == 70 {
 				fatal = completed.err
 				cancel()
 			} else {
@@ -343,9 +387,9 @@ func (s *Session) continueCapture(ctx context.Context, runRef string, run *snaps
 		}
 		completed.record.Record.Complete = recordComplete(completed.record.Record, run.Options)
 		stateMu.Lock()
-		run.Records[completed.member.ID] = completed.record
+		run.Records[completed.member.ID] = cloneRunRecord(completed.record)
 		if fatal == nil && ctx.Err() == nil {
-			if err := s.Store.Update(ctx, runRef, s.Namespace, run); err != nil {
+			if err := s.updateRun(ctx, runRef, revision, run); err != nil {
 				fatal = err
 				cancel()
 			}
@@ -353,16 +397,18 @@ func (s *Session) continueCapture(ctx context.Context, runRef string, run *snaps
 		stateMu.Unlock()
 	}
 	if ctx.Err() != nil {
-		_ = s.Store.Update(context.WithoutCancel(ctx), runRef, s.Namespace, run)
+		stateMu.Lock()
+		_ = s.updateRun(context.WithoutCancel(ctx), runRef, revision, run)
+		stateMu.Unlock()
 		return domain.Response{}, checkpointError(ctx.Err(), runRef)
 	}
 	if fatal != nil {
 		return domain.Response{}, fatal
 	}
-	return s.finalize(ctx, runRef, run)
+	return s.finalize(ctx, runRef, revision, run)
 }
 
-func (s *Session) captureIssue(ctx context.Context, runRef string, run *snapshotRun, member snapshotMember, rr *runRecord, stateMu *sync.Mutex) error {
+func (s *Session) captureIssue(ctx context.Context, runRef string, revision *string, run *snapshotRun, member snapshotMember, rr *runRecord, stateMu *sync.Mutex) error {
 	if rr.Record.ID == "" {
 		rr.Record = snapshotRecord{ID: member.ID, Fields: map[string]string{}, Sections: map[string]snapshotSection{}, Errors: []snapshotError{}}
 	}
@@ -432,7 +478,7 @@ func (s *Session) captureIssue(ctx context.Context, runRef string, run *snapshot
 			}
 			state.Pages, state.Complete = append(state.Pages, page), true
 			rr.Record.Sections[section] = state
-			if err := s.checkpointRecord(ctx, runRef, run, member.ID, *rr, stateMu); err != nil {
+			if err := s.checkpointRecord(ctx, runRef, revision, run, member.ID, *rr, stateMu); err != nil {
 				return err
 			}
 			continue
@@ -449,7 +495,7 @@ func (s *Session) captureIssue(ctx context.Context, runRef string, run *snapshot
 				}
 				limit = min(limit, cap-rr.SectionCounts[section])
 			}
-			r, err := s.Section(ctx, member.ID, section, limit, rr.NextCursor[section])
+			r, err := s.section(ctx, member.ID, section, limit, rr.NextCursor[section], true)
 			if err != nil {
 				return err
 			}
@@ -466,7 +512,7 @@ func (s *Session) captureIssue(ctx context.Context, runRef string, run *snapshot
 				rr.NextCursor[section] = *r.Meta.Pagination.NextCursor
 			}
 			rr.Record.Sections[section] = state
-			if err := s.checkpointRecord(ctx, runRef, run, member.ID, *rr, stateMu); err != nil {
+			if err := s.checkpointRecord(ctx, runRef, revision, run, member.ID, *rr, stateMu); err != nil {
 				return err
 			}
 			if state.Complete {
@@ -480,18 +526,18 @@ func (s *Session) captureIssue(ctx context.Context, runRef string, run *snapshot
 	return nil
 }
 
-func (s *Session) checkpointRecord(ctx context.Context, runRef string, run *snapshotRun, id string, rr runRecord, stateMu *sync.Mutex) error {
+func (s *Session) checkpointRecord(ctx context.Context, runRef string, revision *string, run *snapshotRun, id string, rr runRecord, stateMu *sync.Mutex) error {
 	stateMu.Lock()
 	defer stateMu.Unlock()
-	run.Records[id] = rr
-	return s.Store.Update(ctx, runRef, s.Namespace, run)
+	run.Records[id] = cloneRunRecord(rr)
+	return s.updateRun(ctx, runRef, revision, run)
 }
 
-func (s *Session) finalize(ctx context.Context, runRef string, run *snapshotRun) (domain.Response, error) {
+func (s *Session) finalize(ctx context.Context, runRef string, revision *string, run *snapshotRun) (domain.Response, error) {
 	records := make([]snapshotRecord, 0, len(run.Members))
 	counts := snapshotCounts{Selected: len(run.Members)}
-	allErrors := []snapshotError{}
-	var first, last *string
+	allErrors := append([]snapshotError{}, run.SelectionErrors...)
+	observations := make([]string, 0, len(run.Members))
 	for _, member := range run.Members {
 		record := run.Records[member.ID].Record
 		if record.ID == "" {
@@ -505,15 +551,12 @@ func (s *Session) finalize(ctx context.Context, runRef string, run *snapshotRun)
 		}
 		allErrors = append(allErrors, record.Errors...)
 		if record.FetchedAt != nil {
-			if first == nil || *record.FetchedAt < *first {
-				v := *record.FetchedAt
-				first = &v
-			}
-			if last == nil || *record.FetchedAt > *last {
-				v := *record.FetchedAt
-				last = &v
-			}
+			observations = append(observations, *record.FetchedAt)
 		}
+	}
+	first, last, err := observationBounds(observations)
+	if err != nil {
+		return domain.Response{}, err
 	}
 	recordArtifact, err := s.putJSON(ctx, records)
 	if err != nil {
@@ -524,21 +567,18 @@ func (s *Session) finalize(ctx context.Context, runRef string, run *snapshotRun)
 		Namespace: snapshotNS{BaseURL: s.Namespace.BaseURL, Profile: s.Namespace.Profile, Principal: s.Namespace.Principal}, StartedAt: run.StartedAt, FinishedAt: now(),
 		Consistency: "best_effort", Scope: snapshotScope{InputRef: run.InputRef, InputSHA256: run.InputSHA256, Fields: append([]string{}, run.Options.Fields...), Sections: append([]string{}, run.Options.Sections...), MembershipRef: run.MembershipRef, MembershipSHA256: run.MembershipSHA256},
 		Counts: counts, SelectionComplete: run.SelectionComplete, LimitedBy: run.LimitedBy, CaptureComplete: counts.Failed == 0, RecordsRef: recordArtifact.Ref, Errors: allErrors}
-	ref, err := s.Store.SaveWithRef(ctx, "s", s.Namespace, func(ref string) (any, error) {
+	finish := manifest.CaptureComplete
+	ref, nextRevision, err := s.Store.FinalizeRun(ctx, runRef, s.Namespace, *revision, run, finish, func(ref string) (any, error) {
 		manifest.SnapshotRef = ref
 		return &manifest, nil
 	})
 	if err != nil {
 		return domain.Response{}, err
 	}
+	*revision = nextRevision
 	manifest.SnapshotRef = ref
-	if manifest.CaptureComplete {
-		if err := s.Store.FinishRun(ctx, runRef, s.Namespace); err != nil {
-			return domain.Response{}, err
-		}
-	}
 	r := snapshotResponse("snapshot.create", s.Namespace.Profile, manifest)
-	if !manifest.CaptureComplete || manifest.LimitedBy == "source" {
+	if !manifest.CaptureComplete || manifest.LimitedBy == "source" || len(manifest.Errors) > 0 {
 		partial(&r)
 	}
 	return r, nil
@@ -550,7 +590,7 @@ func (s *Session) Show(ctx context.Context, ref string) (domain.Response, error)
 		return domain.Response{}, err
 	}
 	r := snapshotResponse("snapshot.show", s.Namespace.Profile, manifest)
-	if !manifest.CaptureComplete || manifest.LimitedBy == "source" {
+	if !manifest.CaptureComplete || manifest.LimitedBy == "source" || len(manifest.Errors) > 0 {
 		partial(&r)
 	}
 	return r, nil
@@ -838,8 +878,82 @@ func checkpointError(err error, runRef string) error {
 		}
 		e.Retryable = true
 	}
-	e.Recovery = map[string]any{"run_ref": runRef}
+	recovery := map[string]any{}
+	for key, value := range e.Recovery {
+		recovery[key] = value
+	}
+	recovery["run_ref"] = runRef
+	e.Recovery = recovery
 	return e
+}
+
+func observationBounds(values []string) (*string, *string, error) {
+	var first, last *string
+	var firstTime, lastTime time.Time
+	for _, value := range values {
+		observed, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			return nil, nil, domain.Failure("STORAGE_ERROR", "snapshot observation time is invalid", 11)
+		}
+		if first == nil || observed.Before(firstTime) {
+			copy := value
+			first, firstTime = &copy, observed
+		}
+		if last == nil || observed.After(lastTime) {
+			copy := value
+			last, lastTime = &copy, observed
+		}
+	}
+	return first, last, nil
+}
+
+func (s *Session) updateRun(ctx context.Context, runRef string, revision *string, run *snapshotRun) error {
+	next, err := s.Store.UpdateRun(ctx, runRef, s.Namespace, *revision, run)
+	if err != nil {
+		return err
+	}
+	*revision = next
+	return nil
+}
+
+func cloneRunRecord(in runRecord) runRecord {
+	out := in
+	out.NextCursor = cloneStringMap(in.NextCursor)
+	out.SectionCounts = cloneIntMap(in.SectionCounts)
+	out.Record.Fields = cloneStringMap(in.Record.Fields)
+	if in.Record.Errors != nil {
+		out.Record.Errors = append([]snapshotError{}, in.Record.Errors...)
+	}
+	out.Record.Sections = make(map[string]snapshotSection, len(in.Record.Sections))
+	for name, section := range in.Record.Sections {
+		if section.Pages != nil {
+			section.Pages = append([]snapshotBlob{}, section.Pages...)
+		}
+		out.Record.Sections[name] = section
+	}
+	return out
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
+func cloneIntMap(in map[string]int) map[string]int {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]int, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
 }
 func snapshotErr(err error) snapshotError {
 	e := domain.AsError(err)

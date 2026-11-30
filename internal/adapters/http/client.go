@@ -74,6 +74,9 @@ func New(profile config.Profile) (*Client, error) {
 	transport := stdhttp.DefaultTransport.(*stdhttp.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	if profile.CABundle != "" {
+		if !filepath.IsAbs(profile.CABundle) {
+			return nil, domain.Failure("PRECONDITION_FAILED", "custom CA bundle path must be absolute", 7)
+		}
 		pem, readErr := os.ReadFile(filepath.Clean(profile.CABundle))
 		if readErr != nil {
 			return nil, domain.Failure("PRECONDITION_FAILED", "custom CA bundle could not be read", 7)
@@ -153,13 +156,13 @@ func (c *Client) readRoute(ctx context.Context, method, endpoint string, query u
 		response, requestErr := c.do(bounded, method, requestURL.String(), encodedBody)
 		if requestErr != nil {
 			if bounded.Err() != nil {
-				return deadlineError(bounded.Err())
+				return domain.ContextError(bounded.Err())
 			}
 			if attempt == maxAttempts {
 				return retryExhausted("transport failed after bounded retry")
 			}
 			if err := c.sleep(bounded, c.jitter(backoff(attempt, ""))); err != nil {
-				return deadlineError(err)
+				return domain.AsError(err)
 			}
 			continue
 		}
@@ -171,7 +174,7 @@ func (c *Client) readRoute(ctx context.Context, method, endpoint string, query u
 				return retryExhausted("upstream service unavailable after bounded retry")
 			}
 			if err := c.sleep(bounded, c.jitter(backoff(attempt, retryAfter))); err != nil {
-				return deadlineError(err)
+				return domain.AsError(err)
 			}
 			continue
 		}
@@ -181,6 +184,9 @@ func (c *Client) readRoute(ctx context.Context, method, endpoint string, query u
 		}
 		if out == nil {
 			drainAndClose(response.Body)
+			if f := domain.ContextError(bounded.Err()); f != nil {
+				return f
+			}
 			return nil
 		}
 		contentType := strings.ToLower(response.Header.Get("Content-Type"))
@@ -191,6 +197,9 @@ func (c *Client) readRoute(ctx context.Context, method, endpoint string, query u
 		decodeErr := decodeBoundedJSON(response.Body, out)
 		response.Body.Close()
 		if decodeErr != nil {
+			if f := domain.ContextError(bounded.Err()); f != nil {
+				return f
+			}
 			return domain.Failure("TRANSPORT_FAILED", "upstream returned invalid or oversized JSON", 8)
 		}
 		return nil
@@ -297,12 +306,6 @@ func retryExhausted(message string) *domain.Error {
 	err := domain.Failure("TRANSPORT_FAILED", message, 8)
 	err.Retryable = true
 	err.Recovery = map[string]any{"kind": "backoff"}
-	return err
-}
-
-func deadlineError(error) *domain.Error {
-	err := domain.Failure("DEADLINE_EXCEEDED", "read deadline exceeded", 8)
-	err.Retryable = true
 	return err
 }
 

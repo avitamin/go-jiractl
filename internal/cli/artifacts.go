@@ -5,14 +5,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/avitamin/go-jiractl/internal/application"
 	"github.com/avitamin/go-jiractl/internal/config"
 	"github.com/avitamin/go-jiractl/internal/domain"
+	"github.com/avitamin/go-jiractl/internal/store"
 	"github.com/spf13/cobra"
 )
 
@@ -51,15 +54,36 @@ func (i *invocation) registerArtifacts() {
 		if err != nil {
 			return domain.Response{}, err
 		}
-		ns := i.offlineNamespace()
-		data, meta, err := s.Get(ctx, args[0], ns)
+		data, meta, ns, err := i.loadArtifact(ctx, s, args[0])
 		if err != nil {
 			return domain.Response{}, err
 		}
-		for {
-			value, cont, err := application.SelectJSON(data, pointer, offset, limit, chars)
+		resolved, err := application.ResolveJSONPointer(data, pointer)
+		if err != nil {
+			return domain.Response{}, err
+		}
+		var resolvedRunes []rune
+		if chars {
+			text, ok := resolved.(string)
+			if !ok || !utf8.ValidString(text) {
+				return domain.Response{}, domain.Failure("VALIDATION_FAILED", "character range requires string", 2)
+			}
+			resolvedRunes = []rune(text)
+		}
+		build := func(candidate int) (domain.Response, any, error) {
+			if err := domain.ContextError(ctx.Err()); err != nil {
+				return domain.Response{}, nil, err
+			}
+			var value any
+			var cont map[string]any
+			var err error
+			if chars {
+				value, cont, err = application.SelectJSONRunes(resolvedRunes, pointer, offset, candidate)
+			} else {
+				value, cont, err = application.SelectJSONValue(resolved, pointer, offset, candidate, false)
+			}
 			if err != nil {
-				return domain.Response{}, err
+				return domain.Response{}, nil, err
 			}
 			r := domain.Success("artifact.read", ns.Profile, "artifact", value)
 			r.Meta = meta
@@ -90,34 +114,67 @@ func (i *invocation) registerArtifacts() {
 				r.Status = "partial"
 				r.Error = domain.Failure("PARTIAL_RESULT", "source artifact is incomplete", 9)
 			}
-			b, _ := json.Marshal(r)
-			if len(b)+1 <= i.budget {
-				return r, nil
-			}
-			if items, ok := value.([]any); ok && len(items) > 1 {
-				limit = len(items) - 1
-				continue
-			}
-			if chars && limit > 1 {
-				limit = max(1, limit/2)
-				continue
-			}
-			if !chars {
-				f := domain.Failure("OUTPUT_BUDGET_EXCEEDED", "requested artifact value exceeds output budget", 7)
-				base := pointer
-				if items, ok := value.([]any); ok && len(items) == 1 {
-					base = strings.TrimSuffix(pointer, "/") + "/" + strconv.Itoa(offset)
-					value = items[0]
-				}
-				if target, ok := largestStringPointer(value, base); ok {
-					f.Recovery = map[string]any{"hint": i.artifactReadCommand(cmd, args[0], target, 0, 2000, true)}
-				} else {
-					f.Recovery = map[string]any{"hint": "increase --max-bytes up to 32768 or select a narrower JSON pointer"}
-				}
-				return domain.Response{}, f
-			}
-			return domain.Response{}, domain.Failure("STORAGE_ERROR", "artifact metadata exceeds output budget", 11)
+			return r, value, nil
 		}
+		fits := func(r domain.Response) bool {
+			b, _ := json.Marshal(r)
+			return len(b)+1 <= i.budget
+		}
+		r, value, err := build(limit)
+		if err != nil {
+			return domain.Response{}, err
+		}
+		if fits(r) {
+			return r, nil
+		}
+		maximum := 0
+		switch selected := value.(type) {
+		case []any:
+			maximum = len(selected)
+		case string:
+			if chars {
+				maximum = min(limit, len(resolvedRunes)-offset)
+			}
+		}
+		best := 0
+		var bestResponse domain.Response
+		for low, high := 1, maximum; low <= high; {
+			if err := domain.ContextError(ctx.Err()); err != nil {
+				return domain.Response{}, err
+			}
+			middle := low + (high-low)/2
+			candidate, _, err := build(middle)
+			if err != nil {
+				return domain.Response{}, err
+			}
+			if fits(candidate) {
+				best, bestResponse = middle, candidate
+				low = middle + 1
+			} else {
+				high = middle - 1
+			}
+		}
+		if best > 0 {
+			return bestResponse, nil
+		}
+		f := domain.Failure("OUTPUT_BUDGET_EXCEEDED", "requested artifact value exceeds output budget", 7)
+		f.Recovery = map[string]any{"hint": "increase --max-bytes up to 32768 or select a narrower JSON pointer"}
+		if !chars {
+			base := pointer
+			if items, ok := value.([]any); ok && len(items) > 0 {
+				base = strings.TrimSuffix(pointer, "/") + "/" + strconv.Itoa(offset)
+				value = items[0]
+			}
+			if target, ok := largestStringPointer(value, base); ok {
+				candidate := i.artifactReadCommand(cmd, args[0], target, 0, 2000, true)
+				trial := *f
+				trial.Recovery = map[string]any{"hint": candidate}
+				if errorFitsBudget(i.command, ns.Profile, &trial, i.budget) {
+					f.Recovery = trial.Recovery
+				}
+			}
+		}
+		return domain.Response{}, f
 	})
 	artifact.AddCommand(read)
 	export := &cobra.Command{Use: "export REF", Args: cobra.ExactArgs(1)}
@@ -137,8 +194,10 @@ func (i *invocation) registerArtifacts() {
 		if err != nil {
 			return domain.Response{}, err
 		}
-		ns := i.offlineNamespace()
-		data, _, err := s.Get(ctx, args[0], ns)
+		if pathInsideRoot(s.Root(), absolute) {
+			return domain.Response{}, domain.Failure("POLICY_DENIED", "export destination is inside the artifact store", 12)
+		}
+		data, _, ns, err := i.loadArtifact(ctx, s, args[0])
 		if err != nil {
 			return domain.Response{}, err
 		}
@@ -169,6 +228,50 @@ func (i *invocation) registerArtifacts() {
 	})
 	artifact.AddCommand(export, prune)
 	i.root.AddCommand(artifact)
+}
+
+func (i *invocation) loadArtifact(ctx context.Context, s *store.Store, ref string) ([]byte, domain.Meta, domain.Namespace, error) {
+	profile := i.v.GetString("profile")
+	local := domain.Namespace{Kind: "local", Profile: profile, SchemaVersion: domain.SchemaVersion}
+	if p, err := config.Resolve(i.v, false); err == nil {
+		jira := domain.Namespace{Kind: "jira", BaseURL: p.BaseURL, Profile: p.Name, SchemaVersion: domain.SchemaVersion}
+		data, meta, getErr := s.Get(ctx, ref, jira)
+		if getErr == nil {
+			i.ns = jira
+			return data, meta, jira, nil
+		}
+		if err := domain.ContextError(ctx.Err()); err != nil {
+			return nil, domain.Meta{}, domain.Namespace{}, err
+		}
+		if !isInvalidReference(getErr) {
+			return nil, domain.Meta{}, domain.Namespace{}, getErr
+		}
+	}
+	data, meta, err := s.Get(ctx, ref, local)
+	if contextErr := domain.ContextError(ctx.Err()); contextErr != nil {
+		return nil, domain.Meta{}, domain.Namespace{}, contextErr
+	}
+	if err != nil {
+		return nil, domain.Meta{}, domain.Namespace{}, err
+	}
+	i.ns = local
+	return data, meta, local, nil
+}
+
+func isInvalidReference(err error) bool {
+	var typed *domain.Error
+	return errors.As(err, &typed) && typed.Code == "INVALID_REFERENCE"
+}
+
+func errorFitsBudget(command, profile string, err *domain.Error, budget int) bool {
+	r := domain.ErrorResponse(command, profile, err)
+	b, _ := json.Marshal(r)
+	return len(b)+1 <= budget
+}
+
+func pathInsideRoot(root, target string) bool {
+	relative, err := filepath.Rel(root, target)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
 func continuationInt(cont map[string]any, key string) (int, bool) {

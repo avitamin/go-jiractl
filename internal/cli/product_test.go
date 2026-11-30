@@ -51,6 +51,26 @@ func TestParseJSONAndSecretSafety(t *testing.T) {
 	}
 }
 
+func TestDebugUsesOnlyCommandAndResultMetadata(t *testing.T) {
+	testenv.Isolate(t)
+	const canary = "private-argument-not-for-stderr"
+	for _, tc := range []struct {
+		arg, result string
+		exit        int
+	}{
+		{"issue.get", "OK", 0}, {canary, "VALIDATION_FAILED", 2},
+	} {
+		var out, diagnostics bytes.Buffer
+		exit := Execute([]string{"--debug", "describe", tc.arg}, &out, &diagnostics)
+		line := diagnostics.String()
+		if exit != tc.exit || !json.Valid(out.Bytes()) ||
+			!strings.Contains(line, "command=describe result="+tc.result+" exit="+strconv.Itoa(tc.exit)) ||
+			strings.Contains(line, canary) || strings.Count(line, "\n") != 1 {
+			t.Fatalf("exit=%d debug=%q", exit, line)
+		}
+	}
+}
+
 func TestParseErrorsGiveSafeActionableRecovery(t *testing.T) {
 	testenv.Isolate(t)
 	tests := []struct {

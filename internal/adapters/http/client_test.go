@@ -241,6 +241,40 @@ func TestCallerDeadlineBoundsAllAttempts(t *testing.T) {
 	}
 }
 
+func TestReadInterruptDuringRequestAndBackoff(t *testing.T) {
+	for _, stage := range []string{"request", "backoff"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client, server := tlsClient(t, stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+				if stage == "request" {
+					cancel()
+					<-r.Context().Done()
+					return
+				}
+				w.WriteHeader(stdhttp.StatusTooManyRequests)
+			}))
+			defer server.Close()
+			client.sleep = func(ctx context.Context, _ time.Duration) error {
+				cancel()
+				return ctx.Err()
+			}
+			err := domain.AsError(client.Read(ctx, "myself", "", nil, nil, nil))
+			if err.Code != "INTERRUPTED" || err.Exit != 130 || err.Retryable {
+				t.Fatalf("cancelled %s: %#v", stage, err)
+			}
+		})
+	}
+}
+
+func TestReadTransportRejectsUnresolvedCABundle(t *testing.T) {
+	t.Setenv("SYNTHETIC_TEST_PAT", testPAT)
+	_, err := New(config.Profile{BaseURL: "https://jira.example.invalid", PATEnv: "SYNTHETIC_TEST_PAT", CABundle: "ca.pem"})
+	if err == nil || domain.AsError(err).Code != "PRECONDITION_FAILED" || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("unresolved CA accepted or opened: %v", err)
+	}
+}
+
 func TestNewValidatesTLSAndReadsPATOnlyAtConstruction(t *testing.T) {
 	for _, raw := range []string{
 		"http://jira.example.test", "ftp://jira.example.test", "https://user@jira.example.test",

@@ -21,6 +21,29 @@ func writeConfig(t *testing.T, path, content string) {
 	}
 }
 
+func TestCABundleResolvesFromSelectedConfig(t *testing.T) {
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "profile", "config.toml")
+	writeConfig(t, configFile, "[profiles.default]\nbase_url='https://jira.example.invalid/jira'\ndeployment='server_dc'\nca_bundle='certs/ca.pem'\n")
+	v := New()
+	t.Chdir(dir)
+	if err := Load(v, filepath.Join("profile", "config.toml")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	p, err := Resolve(v, false)
+	if err != nil || p.CABundle != filepath.Join(dir, "profile", "certs", "ca.pem") {
+		t.Fatalf("CA from selected config: path=%q err=%v", p.CABundle, err)
+	}
+	envOnly := New()
+	envOnly.Set("profiles.default.base_url", "https://jira.example.invalid/jira")
+	envOnly.Set("profiles.default.deployment", "server_dc")
+	t.Setenv("JIRACTL_PROFILES_DEFAULT_CA_BUNDLE", "certs/ca.pem")
+	if _, err := Resolve(envOnly, false); err == nil {
+		t.Fatal("accepted a relative CA with no configuration file")
+	}
+}
+
 func TestConfigSources(t *testing.T) {
 	for _, tc := range []struct {
 		name, content              string

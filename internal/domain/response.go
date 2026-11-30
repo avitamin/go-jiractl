@@ -2,6 +2,7 @@
 package domain
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 )
@@ -27,11 +28,28 @@ func Failure(code, message string, exit int) *Error {
 	return &Error{Code: code, Message: message, Exit: exit}
 }
 
+// ContextError preserves the CLI distinction between an interrupt and a timeout.
+func ContextError(err error) *Error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return Failure("INTERRUPTED", "operation interrupted", 130)
+	case errors.Is(err, context.DeadlineExceeded):
+		f := Failure("DEADLINE_EXCEEDED", "operation deadline exceeded", 8)
+		f.Retryable = true
+		return f
+	default:
+		return nil
+	}
+}
+
 // AsError never exposes arbitrary wrapped diagnostics, which may contain secrets.
 func AsError(err error) *Error {
 	var typed *Error
 	if errors.As(err, &typed) {
 		return typed
+	}
+	if f := ContextError(err); f != nil {
+		return f
 	}
 	return Failure("INTERNAL_ERROR", "internal operation failed", 70)
 }

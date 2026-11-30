@@ -1,6 +1,7 @@
 package changeauth
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -115,6 +116,35 @@ func TestLoadSiteAndExactRules(t *testing.T) {
 	assertDenied(t, err)
 }
 
+func TestSiteURLTrailingSlashAndCanonicalDuplicate(t *testing.T) {
+	public, _, _ := ed25519.GenerateKey(rand.Reader)
+	raw := completePolicy(t, public)
+	const base = "https://jira.example.test/context"
+	withSlash := strings.Replace(raw, base+"\"", base+"/\"", 1)
+	if raw == withSlash {
+		t.Fatal("synthetic site URL missing")
+	}
+	files := fakeLoader{files: map[string][]byte{policyPath: []byte(withSlash)}, system: testCAPEM(t)}
+	p, err := load(policyPath, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lookup := range []string{base, base + "/"} {
+		site, err := p.Site(lookup)
+		if err != nil || site.BaseURL != base {
+			t.Fatalf("lookup %q: site=%q, err=%v", lookup, site.BaseURL, err)
+		}
+	}
+	start := strings.Index(raw, "[[sites]]")
+	if start < 0 {
+		t.Fatal("missing sites table")
+	}
+	files.files[policyPath] = []byte(withSlash + "\n" + raw[start:])
+	if _, err := load(policyPath, files); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("duplicate site variants: %v", err)
+	}
+}
+
 func TestLoadCustomCAAndRejectsUnsafeOrAmbiguousPolicy(t *testing.T) {
 	public, _, _ := ed25519.GenerateKey(rand.Reader)
 	base := completePolicy(t, public)
@@ -161,8 +191,8 @@ func TestLoadCustomCAAndRejectsUnsafeOrAmbiguousPolicy(t *testing.T) {
 func TestApproveLowRequiresExplicitYesAndBindsMessage(t *testing.T) {
 	p := &Policy{}
 	terminal := &fakeTerminal{answer: "yes"}
-	p.openTerminal = func() (approvalTerminal, error) { return terminal, nil }
-	approval, err := p.Approve("low", []byte("comment APP-1\u202e"), []byte("line\x1b[31m\nnext\r"))
+	p.openTerminal = func(context.Context) (approvalTerminal, error) { return terminal, nil }
+	approval, err := p.Approve(context.Background(), "low", []byte("comment APP-1\u202e"), []byte("line\x1b[31m\nnext\r"))
 	if err != nil {
 		t.Fatalf("approve low: %v", err)
 	}
@@ -179,8 +209,8 @@ func TestApproveLowRequiresExplicitYesAndBindsMessage(t *testing.T) {
 	assertDenied(t, p.Verify("low", []byte("comment APP-1\u202e"), append(append([]byte(nil), approval...), []byte("{}")...)))
 
 	terminal = &fakeTerminal{answer: "Yes"}
-	p.openTerminal = func() (approvalTerminal, error) { return terminal, nil }
-	_, err = p.Approve("low", []byte("comment APP-1"), nil)
+	p.openTerminal = func(context.Context) (approvalTerminal, error) { return terminal, nil }
+	_, err = p.Approve(context.Background(), "low", []byte("comment APP-1"), nil)
 	assertDenied(t, err)
 }
 
@@ -191,7 +221,7 @@ func TestApproveMediumEncryptedEd25519AndPolicyKeySwapping(t *testing.T) {
 	encrypted := encryptedPrivateKey(t, private, passphrase)
 
 	p := mediumPolicy(public, encrypted, passphrase)
-	approval, err := p.Approve("medium", []byte("update APP-1"), []byte("full change"))
+	approval, err := p.Approve(context.Background(), "medium", []byte("update APP-1"), []byte("full change"))
 	if err != nil {
 		t.Fatalf("approve medium: %v", err)
 	}
@@ -209,7 +239,7 @@ func TestApproveMediumEncryptedEd25519AndPolicyKeySwapping(t *testing.T) {
 	p.readPrivateKey = func(string) ([]byte, error) {
 		return encryptedPrivateKey(t, otherPrivate, passphrase), nil
 	}
-	_, err = p.Approve("medium", []byte("update APP-1"), nil)
+	_, err = p.Approve(context.Background(), "medium", []byte("update APP-1"), nil)
 	assertDenied(t, err)
 }
 
@@ -218,7 +248,7 @@ func TestApproveMediumRejectsWrongPhraseUnencryptedKeyAndBadSignature(t *testing
 	passphrase := []byte("right phrase")
 
 	wrongPhrase := mediumPolicy(public, encryptedPrivateKey(t, private, passphrase), []byte("wrong phrase"))
-	_, err := wrongPhrase.Approve("medium", []byte("update APP-1"), nil)
+	_, err := wrongPhrase.Approve(context.Background(), "medium", []byte("update APP-1"), nil)
 	assertDenied(t, err)
 
 	block, err := ssh.MarshalPrivateKey(private, "synthetic")
@@ -226,11 +256,11 @@ func TestApproveMediumRejectsWrongPhraseUnencryptedKeyAndBadSignature(t *testing
 		t.Fatalf("marshal unencrypted key: %v", err)
 	}
 	unencrypted := mediumPolicy(public, pem.EncodeToMemory(block), passphrase)
-	_, err = unencrypted.Approve("medium", []byte("update APP-1"), nil)
+	_, err = unencrypted.Approve(context.Background(), "medium", []byte("update APP-1"), nil)
 	assertDenied(t, err)
 
 	valid := mediumPolicy(public, encryptedPrivateKey(t, private, passphrase), passphrase)
-	approval, err := valid.Approve("medium", []byte("update APP-1"), nil)
+	approval, err := valid.Approve(context.Background(), "medium", []byte("update APP-1"), nil)
 	if err != nil {
 		t.Fatalf("approve: %v", err)
 	}
@@ -285,7 +315,7 @@ func mediumPolicy(public ed25519.PublicKey, key, phrase []byte) *Policy {
 		trustedPublicKey: append(ed25519.PublicKey(nil), public...),
 		trustedKeyDigest: sha256Sum(public),
 	}
-	p.openTerminal = func() (approvalTerminal, error) {
+	p.openTerminal = func(context.Context) (approvalTerminal, error) {
 		return &fakeTerminal{answer: "yes", passphrase: phrase}, nil
 	}
 	p.readPrivateKey = func(string) ([]byte, error) { return append([]byte(nil), key...), nil }
