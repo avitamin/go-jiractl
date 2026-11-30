@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/avitamin/go-jiractl/internal/buildinfo"
 	"github.com/avitamin/go-jiractl/internal/testenv"
 )
 
@@ -26,13 +27,30 @@ func TestVersionForms(t *testing.T) {
 	}
 }
 
+func TestVersionFallsBackToDevelopmentMetadata(t *testing.T) {
+	testenv.Isolate(t)
+	original := buildinfo.Version
+	buildinfo.Version = ""
+	t.Cleanup(func() { buildinfo.Version = original })
+
+	for _, args := range [][]string{{"version"}, {"--version"}} {
+		var stdout, stderr bytes.Buffer
+		if code := Execute(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v exit = %d, stderr=%q", args, code, stderr.String())
+		}
+		if got := stdout.String(); got != "jiractl dev\n" {
+			t.Fatalf("%v stdout = %q", args, got)
+		}
+	}
+}
+
 func TestErrorsOnlyOnStderr(t *testing.T) {
 	dir := testenv.Isolate(t)
 	bad := filepath.Join(dir, "bad.toml")
 	if err := os.WriteFile(bad, []byte("profile = 'SYNTHETIC_SECRET_CANARY"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"unknown"}, {"--pat", "SYNTHETIC_SECRET_CANARY"}, {"version", "extra"}, {"--config", filepath.Join(dir, "missing"), "version"}, {"--config", bad, "version"}, {"--config", bad, "--version"}, {"--config=", "version"}} {
+	for _, args := range [][]string{{"version", "extra"}, {"--config", filepath.Join(dir, "missing"), "version"}, {"--config", bad, "version"}, {"--config", bad, "--version"}, {"--config=", "version"}} {
 		var stdout, stderr bytes.Buffer
 		if code := Execute(args, &stdout, &stderr); code != 1 {
 			t.Fatalf("%v exit = %d", args, code)

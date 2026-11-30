@@ -4,7 +4,7 @@
 
 ## 0. Состояние реализации
 
-Реализованы Go bootstrap, version-команды и локальная конфигурация. Для v0.1 принят дизайн синтетического Jira mock. Реализация транспорта, mock, subprocess E2E и snapshots запланирована.
+Реализованы команды чтения, хранилище SQLite, синтетический Jira mock и отдельная пробная сборка записи. T08 остаётся условием выпуска. В T09–T11 разрешены реализация и локальные проверки на синтетических данных. Правила ручной серверной проверки описаны в [руководстве владельца](jira-write-preview.md).
 
 **T-TOOLING (future, отдельная задача):** реализовать на Go полный validator schemas/registry/examples и инструмент pinned upstream inventory с тестами и явным разделением static/runtime evidence. Текущие checks не заменяют эти инструменты. Их реализация не входит в bootstrap.
 
@@ -134,15 +134,17 @@ Required snapshot/create/resume/show/read/diff E2E cases, deterministic membersh
 
 **Gate:** независимый rerun, disposition audit и verdicts; все v0.1 criteria выполнены; documented target matrix; benchmark actual numbers; реальные evidence paths/SHAs. Без live validation можно принять offline milestone, но не заявлять verified support вашей Jira. На этом остановить первый проход.
 
-## 5. Задачи v0.2 — только после отдельного разрешения scope
+## 5. Первый срез записи v0.2
 
-**T09 — Write metadata.** Sol: project issue types, create/edit fields, allowed values, users, transition fields, link types. Отдельные DC adapters. Зависит от T08. Gate: нет Cloud ID assumptions, ambiguity/null/unsupported field tests, read-only discovery.
+После T01 разрешены реализация и локальные тесты с синтетическими данными. Отдельную сборку создаёт `make build-write-preview`. Для выпуска остаются обязательными приёмка read-only версии в T08 и серверная приёмка записи в T12. [Контракт](CLI-CONTRACT.md#7-контролируемая-запись-v02) и [результаты локальной проверки](../evidence/write-preview.md).
 
-**T10 — Change plan/ledger.** Sol + Sol security review: immutable payload/digest/TTL/principal, profile write policy, atomic ledger, expected state, bounded reconcile. Зависит от T09. Gate: wrong digest/profile/stale state reject; concurrent apply; crash before/after send; outcome_unknown never retries. Документирован residual TOCTOU, не обещан exactly-once.
+**T09 — Метаданные Jira.** Для трёх операций доступны `metadata edit` и `metadata transitions`. Они показывают ID задачи, проекта, текущего статуса и данные нужного экрана Jira. Для ограниченного комментария проверяется группа или роль. Обнаружение полей создания, пользователей и типов связей относится к будущим операциям.
 
-**T11 — Шесть write operations.** Sol: create, update, assign, transition, comment.add, link.create поверх T10. Handler registry не имеет generic bypass. До серверных тестов — только локальные mocks с synthetic data. Gate: planned payload = applied payload, permissions/screens/required fields, explicit null, partial/ambiguous responses. Серверный write-test выполняет пользователь вручную по инструкции агента с target, expected result и check; агент только читает результат.
+**T10 — План, подтверждение и журнал.** SQLite хранит содержание плана и состояние одной отправки. Действующая системная политика задаёт проекты, риск и рёбра графа. Владелец подтверждает точное изменение в терминале. Для среднего риска нужна подпись Ed25519. При потере ответа `change reconcile` собирает сведения чтением. Проверяются также конкурирующие процессы, изменение разрешений, срок, квота журнала и состояние задачи перед отправкой.
 
-**T12 — Write acceptance.** Независимый Sol reviewer + Sol. Пользователь вручную выполняет sandbox E2E по инструкции агента; агент читает receipts и side effects, проверяет evidence after simulated response loss и не исполняет write, исправления или cleanup. Retries disabled. Документировать отсутствие bulk/rollback и пределы approval digest. Только после gate поддержка записи становится accepted.
+**T11 — Три операции записи.** `comment.add` публикует текст с выбранной видимостью, `issue.update` заменяет только `description`, а `issue.transition` выполняет один переход. Переход для передачи на проверку связан с квитанцией комментария, в котором указаны стенд, версия и ссылка на выкладку. `issue.create`, `issue.assign` и `link.create` отложены.
+
+**T12 — Приёмка выпуска.** После T08 владелец вручную выполняет согласованную запись на выбранном сервере. После его сообщения агент сверяет состояние чтением. В отчёте отдельно фиксируются действие со слов владельца, наблюдения в Jira и ограничения доказательств. Серверные повторы, исправления и очистка остаются за владельцем. [Инструкция владельца](jira-write-preview.md).
 
 ## 6. Расширение reference coverage
 

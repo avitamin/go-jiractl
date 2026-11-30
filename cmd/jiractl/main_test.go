@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +36,20 @@ func TestLinkedVersion(t *testing.T) {
 		}
 		if string(stdout) != "jiractl 1.2.3-test\n" || stderr.Len() != 0 {
 			t.Fatalf("stdout=%q stderr=%q", stdout, stderr.String())
+		}
+	}
+	for _, args := range [][]string{{"describe", "issue.get"}, {"unknown"}} {
+		cmd := exec.Command(binary, args...)
+		var out, errout bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &errout
+		err := cmd.Run()
+		expected := 0
+		if args[0] == "unknown" {
+			expected = 2
+		}
+		if cmd.ProcessState.ExitCode() != expected || !json.Valid(out.Bytes()) || errout.Len() != 0 {
+			t.Fatalf("product subprocess %v: %v out=%s stderr=%s", args, err, out.String(), errout.String())
 		}
 	}
 }

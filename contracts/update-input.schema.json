@@ -14,11 +14,11 @@
     },
     "fields": {
       "type": "object",
-      "minProperties": 1,
-      "propertyNames": {
-        "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
+      "required": ["description"],
+      "properties": {
+        "description": { "type": ["string", "null"] }
       },
-      "additionalProperties": {}
+      "additionalProperties": false
     }
   },
   "additionalProperties": false,

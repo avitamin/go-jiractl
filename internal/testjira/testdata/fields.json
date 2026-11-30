@@ -1,0 +1,16 @@
+[
+  {
+    "id": "summary",
+    "name": "Summary",
+    "custom": false,
+    "orderable": true,
+    "navigable": true,
+    "searchable": true
+  },
+  {
+    "id": "customfield_10001",
+    "name": "Nested synthetic",
+    "custom": true,
+    "schema": {"type": "any", "custom": "synthetic"}
+  }
+]

@@ -1,9 +1,11 @@
 {
   "plan_ref": "p_0123456789abcdef0123456789abcdef",
-  "digest": "ae0a69de87f3089178b0a2101d47233a5e2bd61652eead05dfe686f671658b69",
+  "digest": "f89325d79d0e35746705b4de2af5c2a5098556219a951a62e0c86b1fcce646ac",
   "payload": {
     "schema_version": "jiractl.plan.v1",
     "operation": "issue.update",
+    "risk": "medium",
+    "project_id": "10",
     "base_url": "https://jira.example.internal/jira",
     "principal": "synthetic-user",
     "profile": "default",
@@ -12,12 +14,12 @@
     "input": {
       "issue": "APP-421",
       "fields": {
-        "summary": "Исправить сохранение формы"
+        "description": "Проверить сохранение формы при повторной отправке."
       }
     },
     "expected_state": {
       "issue_id": "10421",
-      "summary": "Сохранение формы",
+      "description": "Проверить сохранение формы.",
       "updated": "2026-09-04T15:30:00Z"
     },
     "concurrency_guarantee": "best_effort"

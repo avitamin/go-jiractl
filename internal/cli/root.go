@@ -8,14 +8,23 @@ import (
 	"github.com/avitamin/go-jiractl/internal/buildinfo"
 	"github.com/avitamin/go-jiractl/internal/config"
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 )
 
 // NewRoot creates a command tree and configuration registry for one invocation.
 func NewRoot(stdout, stderr io.Writer) *cobra.Command {
+	root, _ := newRoot(stdout, stderr)
+	return root
+}
+
+func newRoot(stdout, stderr io.Writer) (*cobra.Command, *viper.Viper) {
 	v := config.New()
 	root := &cobra.Command{
-		Use:           "jiractl",
-		Short:         "Jira CLI bootstrap",
+		Use:   "jiractl",
+		Short: "Read Jira context with bounded JSON output",
+		Example: "  jiractl issue get KEY\n" +
+			"  jiractl issue section KEY comments\n" +
+			"  jiractl artifact read REF --pointer /items --offset 0 --limit 10",
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		Args:          cobra.NoArgs,
@@ -43,7 +52,7 @@ func NewRoot(stdout, stderr io.Writer) *cobra.Command {
 		return config.Load(v, path)
 	}
 	printVersion := func(cmd *cobra.Command, args []string) error {
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "jiractl %s\n", buildinfo.Version)
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "jiractl %s\n", buildinfo.Current())
 		return err
 	}
 	root.RunE = func(cmd *cobra.Command, args []string) error {
@@ -59,16 +68,10 @@ func NewRoot(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(&cobra.Command{
 		Use: "version", Short: "Print version", Args: cobra.NoArgs, RunE: printVersion,
 	})
-	return root
+	return root, v
 }
 
 // Execute reports each error once on stderr and returns a process exit code.
 func Execute(args []string, stdout, stderr io.Writer) int {
-	root := NewRoot(stdout, stderr)
-	root.SetArgs(args)
-	if err := root.Execute(); err != nil {
-		fmt.Fprintln(stderr, "Error:", err)
-		return 1
-	}
-	return 0
+	return executeProduct(args, stdout, stderr)
 }

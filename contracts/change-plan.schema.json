@@ -21,6 +21,8 @@
       "required": [
         "schema_version",
         "operation",
+        "risk",
+        "project_id",
         "base_url",
         "principal",
         "profile",
@@ -36,13 +38,17 @@
         },
         "operation": {
           "enum": [
-            "issue.create",
             "issue.update",
-            "issue.assign",
             "issue.transition",
-            "comment.add",
-            "link.create"
+            "comment.add"
           ]
+        },
+        "risk": {
+          "enum": ["low", "medium"]
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1
         },
         "base_url": {
           "type": "string",
@@ -75,6 +81,26 @@
           ]
         }
       },
+      "oneOf": [
+        {
+          "properties": {
+            "operation": { "const": "comment.add" },
+            "input": { "$ref": "comment-input.schema.json" }
+          }
+        },
+        {
+          "properties": {
+            "operation": { "const": "issue.update" },
+            "input": { "$ref": "update-input.schema.json" }
+          }
+        },
+        {
+          "properties": {
+            "operation": { "const": "issue.transition" },
+            "input": { "$ref": "transition-input.schema.json" }
+          }
+        }
+      ],
       "additionalProperties": false
     }
   },

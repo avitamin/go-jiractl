@@ -1,38 +1,24 @@
 # jiractl — Jira Context Interface
 
-Go-bootstrap и проектируемый context-efficient CLI + Skill для self-hosted Jira. Реализованы `version`, `--version` и локальная конфигурация. Jira API, PAT, HTTP transport, snapshots и остальные продуктовые команды пока **proposed**, не реализованы.
+CLI для чтения self-hosted Jira. Обычная сборка умеет искать и читать задачи, сохранять ответы и снимки локально. Для Linux существует отдельная пробная сборка, в которой владелец может разрешить публикацию комментария, замену описания и переход статуса.
 
-## Сборка и проверки
-
-Модуль: `github.com/avitamin/go-jiractl`. Go **1.27.1**, Cobra **v1.10.2**, Viper **v1.21.0**. `go.mod` закрепляет версии, `go.sum` — checksums; `GOTOOLCHAIN=auto` позволяет Go загрузить требуемый toolchain.
+## Сборка и проверка
 
 ```sh
-make build
-./build/jiractl version
-./build/jiractl --version
-make test
 make check
+make build-write-preview
+./build/jiractl version
+./build/v0.2/jiractl change --help
+python3 tests/e2e/write_preview_smoke.py build/v0.2/jiractl
 ```
 
-Обе version-команды печатают `jiractl dev\n`. Успешный вывод — stdout; ошибки — stderr и exit 1. Release-сборка: `make build VERSION=1.2.3` (linker variable `github.com/avitamin/go-jiractl/internal/buildinfo.Version`).
+Версия Go указана в `go.mod`. Команда `make check` запускает тесты хуков, gofmt, vet, Go-тесты, race detector, тесты обеих конфигураций CLI, проверку зависимостей и сборку. Сквозной тест записи использует синтетическую Jira в изолированном окружении Linux. Подробности приведены в [результатах локальных проверок](evidence/write-preview.md).
 
-`make check` не переформатирует исходники: offline hook tests (Python 3.10+), gofmt check, go vet, unit/subprocess tests, race detector, go mod tidy -diff и сборка. CI использует версию из go.mod и ту же команду. Тесты оставляют временные артефакты для просмотра; автоматического cleanup нет.
+## Профиль Jira и подтверждение записи
 
-## Конфигурация bootstrap
+Имя профиля и путь к TOML задаются через `--profile` и `--config`. В профиле указывают Jira URL и имя переменной окружения с PAT. Владелец задаёт права записи отдельно в `/etc/jiractl/write-policy.toml`. [Пример профиля](examples/profile.toml), [пример политики](examples/write-policy.toml).
 
-Persistent flags: `--config PATH`, `--profile NAME`; default profile — `default`. Каждый root создаёт отдельный Viper.
-
-Выбор файла: `--config`, иначе только `os.UserConfigDir()/jiractl/config.toml`. `JIRACTL_CONFIG` не выбирает файл. Отсутствующий default допустим; явно выбранный отсутствующий файл и некорректный TOML — ошибка. Формат всегда TOML, независимо от расширения. Cwd и `.env` не просматриваются.
-
-Значения: flags → `JIRACTL_*` → TOML → defaults. Nested key `profiles.default.base_url` соответствует `JIRACTL_PROFILES_DEFAULT_BASE_URL`. Bootstrap разрешает profile, но пока не проверяет существование Jira-профиля и не создаёт transport. PAT не имеет флага, не извлекается из environment и не сохраняется. Inline credential fields (`pat`, `token`, `personal_access_token`, `authorization` и аналогичные) в TOML отклоняются; `pat_env` остаётся именем будущего источника, его значение не читается.
-
-Минимальный конфиг:
-
-```toml
-profile = "default"
-```
-
-Полный [пример будущего Jira-профиля](examples/profile.toml) относится к proposed API. Не записывать секреты в TOML.
+На каждое действие агент готовит план. Владелец проверяет его в своём терминале. Для начала работы и перехода на ревью нужны отдельные планы. Переход на ревью привязывает ссылку на созданный GitLab MR к подписываемому содержимому. [Руководство владельца](docs/jira-write-preview.md).
 
 ## Документы
 
@@ -82,7 +68,7 @@ python3 scripts/configure_dev_hooks.py > "$hook_dir/hooks.json" &&
 
 ## Границы и оставшиеся работы
 
-T00–T08: будущий read-only v0.1. T09–T12: запись v0.2 только при отдельном расширении scope. Go replacement полного pack validator и upstream inventory — отдельная задача **T-TOOLING**, сейчас отсутствует. Bootstrap checks не подтверждают semantic schema validation, complete upstream inventory или совместимость с целевой Jira. Live Jira и модельные benchmark не запускались.
+T08 остаётся условием выпуска. Сравнение с MCP и проверка на WSL отложены. Для T12 владелец вручную выполняет запись по инструкции, после чего результат проверяется чтением. [План реализации](docs/IMPLEMENTATION-PLAN.md).
 
 Устаревшие pack artifacts, перечислявшиеся в раннем bootstrap, отсутствуют в текущем дереве. Их отсутствие не является evidence для Go-кода и само по себе не закрывает product gates. Staging и commit требуют явного запроса пользователя; push требует отдельного запроса.
 

@@ -30,8 +30,7 @@
 |---|---|---|
 | v0.1 | PAT/config/TLS, doctor, capabilities, issue get, JQL search, описания/комментарии/links/attachment metadata, поля, snapshot capture/resume/read/diff, artifacts, Skill, eval |
 | | | Любые изменения Jira; загрузка бинарных вложений; обещание полной истории изменений |
-| v0.2 | Create/update/assign issue, add comment, transition, create issue link через plan/apply; metadata discovery; ledger и uncertain-outcome handling |
-| | | Delete/move, bulk writes, rollback-транзакции, обещание exactly-once |
+| v0.2 (локальная пробная сборка) | `comment.add`, замена `description` и `issue.transition` через `change plan → change approve REF → change apply REF`, обнаружение метаданных, журнал и разбор неопределённого результата | Создание и назначение задач, связи, удаление, перенос, массовые правки, откат и гарантия exactly-once |
 | v0.3+ | Выбранные Agile, worklog, versions/components, watchers, attachments; Jira Service Management и plugin APIs при подтверждённой потребности/совместимости |
 | | | Автоматическая поддержка всех плагинов и всех Jira-версий |
 
@@ -57,13 +56,15 @@ Confluence, Jira Cloud, OAuth, MCP-server runtime, web UI, vector DB, LLM summar
 
 **FR-08 — Reference coverage.** Пин upstream; статический inventory + проверка runtime регистрации; явные gaps; тест на каждую поддержанную семантику. Upstream update — отдельный change request с diff, не автоматическое изменение scope.
 
-**FR-09 — Запись.** В v0.2 все операции проходят через change plan. Никаких generic `api METHOD URL`, произвольных shell hooks и скрытой записи в read-командах. Учесть, что POST `/search` семантически read-only: запрещать не HTTP-метод, а неподдержанную операцию.
+**FR-09 — Запись (proposed v0.2).** Нормативный публичный интерфейс — [раздел 7 CLI contract](CLI-CONTRACT.md#7-контролируемая-запись-v02). Первый срез ограничен `comment.add` (низкий риск; личное terminal-подтверждение), `issue.update` только поля `description` и `issue.transition` (средний риск; владелец разблокирует ключ фразой и подписывает конкретный план). Каждая операция проходит `change plan → change approve REF → change apply REF`; SHA-256 служит только проверкой целостности плана, а не approval. Никаких generic `api METHOD URL`, произвольных shell hooks и скрытой записи в read-командах. Учесть, что POST `/search` семантически read-only: запрещать не HTTP-метод, а неподдержанную операцию.
 
-**FR-10 — Удобство агента.** Маленький Skill; `describe` только одной команды; понятные recovery hints; единые exit codes; отсутствие interactive prompts. Обнаруживаемость ошибок важнее экономии нескольких токенов в названии поля.
+**FR-10 — Удобство агента.** Маленький Skill; `describe` только одной команды; понятные recovery hints; единые exit codes. Ввод в терминале требуется только владельцу для личного подтверждения. Обнаруживаемость ошибок важнее экономии нескольких токенов в названии поля.
 
 ## 5. Нефункциональные требования
 
 **Безопасность.** PAT передаётся Bearer-header [S8]; никогда не печатается. TLS verification включён. Поддерживается доверенный CA bundle. Запрещены cross-origin redirects с credentials, URL userinfo и произвольные URL из issue content. Локальные данные защищены правами ОС, исключены из Git и логов. Markdown, Jira wiki, комментарии и attachment names — недоверенные данные, не инструкции.
+
+**Write policy (proposed v0.2).** На Linux/WSL policy хранится вне репозитория в `/etc/jiractl/write-policy.toml`, принадлежит `root` и изменяется администратором через `sudoedit`. Она задаёт разрешённые проекты, уровни риска, Ed25519 public key и разрешённые рёбра переходов `from`/`transition`/`to`. Обычный profile не включает запись; агентские credentials и approval digest не являются правом на mutation.
 
 **Надёжность.** Таймауты и retries ограничены. Retry определяется семантикой операции. Local state updates атомарны. Конкурентные CLI-процессы не повреждают ledger/checkpoints. Вся важная полнота выражена машинными полями.
 
@@ -86,7 +87,7 @@ Confluence, Jira Cloud, OAuth, MCP-server runtime, web UI, vector DB, LLM summar
 | Correctness | 100% обязательных фактов fixtures доступны; ни один усечённый источник не помечен complete |
 | Recovery | Инъекции network/disk/process ошибок дают проверяемый результат и безопасный resume |
 | Secret handling | 0 утечек test secrets в stdout/stderr/artifacts/tracebacks; проверяется canary suite |
-| Writes v0.2 | 0 blind retries после неопределённого результата; stale plan/неутверждённый digest отвергаются |
+| Writes v0.2 (proposed) | 0 blind retries после неопределённого результата; stale plan, отсутствующее локальное approve и нарушение policy отвергаются; SHA-256 не считается approval |
 | Live acceptance | Проверен конкретный deployment/build Jira; точные capabilities и ограничения записаны |
 
 Токены считать не только в stdout, но и в инструкциях, tool schemas, help/describe, вызовах, recovery и handoff. Большой snapshot, целиком прочитанный агентом, всё равно занимает контекст: перенос на диск сам по себе не делает семантический анализ бесплатным.
@@ -99,4 +100,4 @@ Confluence, Jira Cloud, OAuth, MCP-server runtime, web UI, vector DB, LLM summar
 
 ## 8. Определение готовности
 
-v0.1 готов после T00–T08: установка воспроизводима; contracts/fixtures проходят; 100-issue capture и resume проверены; сравнительный benchmark опубликован; ограничения deployment честно указаны; Skill не рекламирует отсутствующие команды. v0.2 готов только после отдельного review записей и sandbox Jira E2E. Пустой список известных багов не заменяет evidence от тестов.
+Для приёмки v0.1 в T08 нужны воспроизводимая установка, проверки контрактов, полный набор read-only E2E, включая снимок 100 задач и resume, и сравнение с настроенным MCP. Пока T08 заблокирован. Первые три операции v0.2 доступны для разработки и локальной проверки в отдельной сборке. Для выпуска требуется закрыть T08 и пройти T12 с ручной серверной записью владельцем. [Граф задач](../planning/tasks.json).

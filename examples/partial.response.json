@@ -4,17 +4,22 @@
   "status": "partial",
   "data": {
     "schema_version": "jiractl.snapshot.v1",
+    "cli_version": "dev",
+    "first_observed_at": "2026-09-05T00:00:00Z",
+    "last_observed_at": "2026-09-05T00:01:00Z",
+    "records_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "snapshot_ref": "s_0123456789abcdef0123456789abcdef",
     "run_ref": "r_0123456789abcdef0123456789abcdef",
     "namespace": {
       "base_url": "https://jira.example.internal/jira",
       "profile": "default",
-      "principal": "synthetic-user"
+      "principal": "key:synthetic-user"
     },
     "started_at": "2026-09-05T00:00:00Z",
     "finished_at": "2026-09-05T00:01:00Z",
     "consistency": "best_effort",
     "scope": {
+      "membership_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "input_ref": "a_0123456789abcdef0123456789abcdef",
       "input_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "fields": [

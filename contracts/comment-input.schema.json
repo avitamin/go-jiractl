@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "comment.add input v1",
+  "type": "object",
+  "required": ["issue", "body", "format"],
+  "properties": {
+    "issue": { "type": "string", "minLength": 1, "maxLength": 255 },
+    "body": { "type": "string", "minLength": 1 },
+    "format": { "enum": ["jira-wiki", "plain"] },
+    "visibility": {
+      "type": "object",
+      "required": ["type", "value"],
+      "properties": {
+        "type": { "enum": ["group", "role"] },
+        "value": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Snapshot record index entry",
+  "type": "object",
+  "required": ["id", "key", "complete", "fetched_at", "source_updated", "fields", "sections", "payload", "errors"],
+  "properties": {
+    "id": {"type":"string", "minLength":1},
+    "key": {"type":["string","null"]},
+    "complete": {"type":"boolean"},
+    "fetched_at": {"type":["string","null"],"format":"date-time"},
+    "source_updated": {"type":["string","null"]},
+    "fields": {"type":"object","additionalProperties":{"enum":["available","null","unknown","unavailable","not_authorized"]}},
+    "sections": {"type":"object","additionalProperties":{"type":"object","required":["complete","pages"],"properties":{"complete":{"type":"boolean"},"pages":{"type":"array","items":{"$ref":"#/$defs/blob"}}}}},
+    "payload": {"anyOf":[{"type":"null"},{"$ref":"#/$defs/blob"}]},
+    "errors": {"type":"array","items":{"type":"object","required":["code","message","retryable"],"properties":{"code":{"type":"string"},"message":{"type":"string"},"retryable":{"type":"boolean"}}}}
+  },
+  "$defs": {
+    "blob": {"type":"object","required":["ref","sha256"],"properties":{"ref":{"type":"string","pattern":"^a_[0-9a-f]{32}$"},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}
+  }
+}

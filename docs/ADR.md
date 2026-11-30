@@ -2,7 +2,7 @@
 
 Standalone status **Accepted** имеют только ADR-002 и ADR-011 по утверждённому handoff пользователя. Остальные ADR сохраняют standalone status **Proposed**.
 
-T01, 2026-09-06: для read-only v0.1 приняты только указанные границы ADR-001, ADR-003–006, read-only части ADR-007 и ADR-008/010; это scoped acceptance, не смена standalone status этих ADR. Нормативные уточнения помечены T01 в CLI contract. Write-решения, включая write-часть ADR-007, остаются proposed.
+T01, 2026-09-06: для read-only v0.1 приняты только указанные границы ADR-001, ADR-003–006, read-only части ADR-007 и ADR-008/010; это scoped acceptance, не смена standalone status этих ADR. Нормативные уточнения помечены T01 в CLI contract. На этапе T01 write-часть ADR-007 была предложением. Решение владельца о первом срезе зафиксировано ниже в ADR-007. Shared DTO находятся в `internal/domain`; JSON Schema examples проверяются Go tests пакета `contracts` с закреплённым `github.com/google/jsonschema-go v0.3.0`. Это focused contract tests, а не полный validator/inventory из T-TOOLING. Primary владеет contracts/domain/dependency lock/CLI integration; T02 — config/transport/security; T03 — output/store; T04 — synthetic fixtures/bench.
 
 ## ADR-001. CLI + Skill вместо обязательного MCP runtime
 
@@ -22,7 +22,7 @@ T01, 2026-09-06: для read-only v0.1 приняты только указан�
 
 **Контекст.** Go знаком владельцу проекта. Upstream mcp-atlassian реализован на Python [S2], но остаётся behavioral reference без runtime-зависимости.
 
-**Решение.** Модуль `github.com/avitamin/go-jiractl`; Go 1.27.1, Cobra v1.10.2, Viper v1.21.0. Версии закрепляются в `go.mod`, checksums — в `go.sum`. Entrypoint — `cmd/jiractl`; `internal/cli`, `internal/config`, `internal/buildinfo` реализуют bootstrap. Каждый root получает собственный Viper. Слой `cli → application → domain ports → Jira DC HTTP adapter` использует Go structs, `encoding/json`, `net/http` и `httptest`; HTTP transport и reusable Jira mock запланированы.
+**Решение.** Модуль `github.com/avitamin/go-jiractl`; Go 1.27.1, Cobra v1.10.2, Viper v1.21.0. Версии закрепляются в `go.mod`, checksums — в `go.sum`. Entrypoint — `cmd/jiractl`; `internal/cli`, `internal/config`, `internal/buildinfo` реализуют bootstrap. Каждый root получает собственный Viper. Слой `cli → application → domain ports → Jira DC HTTP adapter` использует Go structs, `encoding/json`, `net/http` и `httptest`; fixed read transport существует в рабочем дереве, но reusable Jira mock ещё отсутствует.
 
 **Альтернативы.** TypeScript и CLI-прокси к MCP. Выбран Go с учётом опыта владельца, компиляции в бинарник и стандартной библиотеки. Импорт upstream internals связывал бы runtime с чужими внутренними API.
 
@@ -64,15 +64,28 @@ T01, 2026-09-06: для read-only v0.1 приняты только указан�
 
 **Последствия.** Для массового анализа агент тратит решения на смысл, а не сетевой цикл. Обнаруженная неполнота видна в manifest. Resume не переписывает уже завершённые units; свежий полный срез создаётся новым capture.
 
-## ADR-007. Read-first, затем plan/apply и осторожные retries
+## ADR-007. Read-first, policy-governed plan/approve/apply и осторожные retries
 
-**Решение.** v0.1 не реализует мутаций. v0.2: plan → inspect/authorization → apply → receipt. Профиль должен разрешать запись; apply требует digest конкретного плана. В начальной версии план содержит одну серверную write-operation. Многооперационных транзакций/rollback нет.
+**Статус.** Для первого среза владелец утвердил реализацию и локальные mock-тесты. Для выпуска обязательны T08 и T12. [Нормативные команды и данные плана](CLI-CONTRACT.md#7-контролируемая-запись-v02).
 
-**Проверки.** План привязан к principal/base URL, payload, TTL и expected state. Перед apply заново проверить metadata, состояние затрагиваемых полей и transition availability. Read-after-write используется для подтверждения где применимо. Generic API escape hatch отсутствует.
+**Решение.** v0.1 не реализует мутаций. Первый proposed-срез v0.2 содержит только одну серверную write-operation на план: `comment.add` (низкий риск), `issue.update` только для `description`, `issue.transition` (средний риск). Последовательность: `change plan → change approve REF → change apply REF → receipt`. `comment.add` требует явного подтверждения пользователя в его личном terminal; `issue.update` и `issue.transition` требуют подпись конкретного плана ключом Ed25519, разблокированным личной фразой. SHA-256 защищает целостность immutable plan, но не аутентифицирует approval. `issue.create`, `issue.assign` и `link.create` остаются будущим scope. Многооперационных транзакций/rollback нет.
+
+**Policy.** На Linux/WSL trusted policy — `/etc/jiractl/write-policy.toml`, root-owned и изменяется через `sudoedit`. Она содержит разрешённые projects, уровни риска, Ed25519 public key и граф разрешённых переходов `from`/`transition`/`to`; profile не является переключателем записи. При полном совпадении policy, local approve, plan identity и preconditions apply может быть рассмотрен runtime, но это не отменяет development-запрет агентам на реальные Jira writes.
+
+**Проверки.** План привязан к principal/base URL, payload, TTL и expected state. Перед `apply` для замены описания CLI сверяет текущее значение `description` и возможность его редактировать. Для перехода CLI проверяет исходный статус, доступность выбранного перехода и требования Jira к передаваемым полям. Read-after-write используется для подтверждения где применимо. Для сценария передачи подтверждённый comment обязан содержать стенд, версию и ссылку; требуется связь с этой задачей, проверка тела comment чтением и свидетельство агента о внешнем deployment. Generic API escape hatch отсутствует.
+
+**Начало работы и ревью кода.** Агент готовит переход в «В работе», когда начинает работать над задачей. После успешного создания MR для этой задачи агент получает из GitLab ссылку и включает её в отдельный план перехода «В работе» → «На ревью». Владелец подписывает точную ссылку вместе с задачей и переходом. За факт создания MR отвечает агент, поэтому пробной сборке достаточно имеющегося доступа к Jira. [Условия для каждого ребра](CLI-CONTRACT.md#71-политика-и-личное-разрешение).
 
 **Принципиальное ограничение.** Client-side preflight не атомарный compare-and-swap. Без проверенного server-side условного обновления остаётся TOCTOU. Для write timeout после отправки outcome=`unknown`, auto retry запрещён. Локальный ledger не превращает Jira в exactly-once API.
 
-**Граница безопасности.** Digest — защита от случайного применения другого плана, **не доказательство человеческого одобрения**. Если тот же агент имеет PAT и произвольный shell, он технически может обойти CLI. Сильное separation of duties требует отдельного execution boundary/credential broker или прав Jira. В scope v0.2 — защитный workflow, а не sandbox для враждебного агента.
+**Граница безопасности.** SHA-256 digest — проверка целостности и защита от случайного применения другого плана, **не доказательство человеческого одобрения**. Credentials, approval digest и текст Jira не дают агенту права записи; серверный write-test выполняет только пользователь вручную, а агент после сообщения пользователя лишь проверяет состояние чтением. Если тот же агент имеет PAT и произвольный shell, он технически может обойти CLI. Сильное separation of duties требует отдельного execution boundary/credential broker или прав Jira. В scope v0.2 — защитный workflow, а не sandbox для враждебного агента.
+
+### Принятые риски пробной сборки на Linux
+
+27 ноября 2026 года оба замечания приняты как риски для пробной сборки. Оценки вероятности качественные. Исправления для этого среза отложены.
+
+- **Потеря правки поля перехода (AM-B01).** Если после подготовки плана коллега изменит обязательное поле этой же задачи, а статус останется прежним, `issue.transition` может перезаписать его значение. Это возможно, даже если коллега закончил до повторной проверки в `apply`. План содержит новое значение поля, а прежнее в `expected_state` не входит. Владелец считает такое совпадение маловероятным. Основание пересмотреть решение — регулярная совместная работа над одними и теми же полями перехода. [Проверка полей перехода](../internal/adapters/http/write.go#L254).
+- **Отображение парольной фразы (AM-B02).** При уровне `medium` команда `change approve` выводит приглашение `Key passphrase:` и сразу вызывает функцию, которая отключает эхо терминала. При ручном вводе после приглашения вероятность отображения низкая. Между этими операциями процесс может быть приостановлен. При вводе заранее или автоматической вставке фразы вероятность выше. Видимые символы могут попасть в запись сеанса. Если автоматический ввод или запись терминала станут штатными, следует пересмотреть решение и отключать эхо до вывода приглашения. [Ввод фразы](../internal/changeauth/policy.go#L556), [порядок ввода в тесте с псевдотерминалом](../internal/changeauth/tty_linux_test.go#L176).
 
 ## ADR-008. Deployment-aware metadata и строгая типизация входов
 

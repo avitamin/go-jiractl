@@ -1,0 +1,7 @@
+{
+  "baseUrl": "https://127.0.0.1.invalid/jira",
+  "version": "8.20.0",
+  "versionNumbers": [8, 20, 0],
+  "deploymentType": "Server",
+  "buildNumber": "820000"
+}

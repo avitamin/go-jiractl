@@ -4,11 +4,11 @@
 
 `jiractl version` и `jiractl --version` печатают `jiractl dev\n` (release version подменяется linker flag). Это текстовый служебный вывод, исключение из будущего JSON envelope. Ошибки bootstrap: stderr, exit 1; stdout ошибок пуст. Обе формы version проверяют конфигурацию перед выводом. `--help` показывает справку без загрузки конфигурации.
 
-Persistent flags: `--config PATH`, `--profile NAME`. Отдельный Viper на экземпляр root; profile по умолчанию `default`. Файл выбирается только через `--config`, иначе `os.UserConfigDir()/jiractl/config.toml`; `JIRACTL_CONFIG` не выбирает файл. Отсутствующий default допустим, отсутствующий explicit или некорректный TOML — ошибка. Значения: flags → `JIRACTL_*` → TOML → defaults; nested key dots заменяются на underscores. Cwd и .env не используются; PAT provider и сохранение конфигурации отсутствуют. Inline credential fields в TOML отклоняются до загрузки в основной Viper.
+Persistent flags: `--config PATH`, `--profile NAME`. Отдельный Viper на экземпляр root; profile по умолчанию `default`. Файл выбирается только через `--config`, иначе `os.UserConfigDir()/jiractl/config.toml`; `JIRACTL_CONFIG` не выбирает файл. Отсутствующий default допустим, отсутствующий explicit или некорректный TOML — ошибка. Значения: flags → `JIRACTL_*` → TOML → defaults; nested key dots заменяются на underscores. Рабочий каталог и .env не используются. Для локальных команд PAT не требуется. Inline credential fields в TOML отклоняются до загрузки в основной Viper.
 
-Следующие разделы описывают проектируемые команды v0.1 и v0.2.
+**Остальные разделы ниже — нормативный продуктовый контракт до приёмки v0.1.** Read-команды, JSON output, transport, artifacts и snapshot core реализованы в рабочем дереве; проверенные результаты и открытые gates перечислены в README и implementation plan. Присутствие команды не доказывает target compatibility или завершение всех release gates.
 
-**Нормативная спецификация до release acceptance.** `MUST` — обязательное поведение; `SHOULD` — рекомендуемое с документированным исключением. Версия executable и версия wire/schema независимы. Разделы v0.2 остаются proposed и не реализованы.
+**Нормативная спецификация до приёмки выпуска.** `MUST` обозначает обязательное поведение, `SHOULD` — рекомендуемое с документированным исключением. Версия бинарника и версии схем независимы. Для Linux/WSL доступна отдельная сборка трёх операций v0.2. Доступность команды в запущенной сборке показывает `describe COMMAND_ID`. [Порядок настройки и проверки записи](jira-write-preview.md).
 
 ## 1. Общая форма и discovery
 
@@ -28,7 +28,7 @@ Global options ставятся перед resource; command-specific options �
 
 `--help` и `--version` — явные text-mode исключения. Все остальные data-команды в json mode, включая ошибки CLI parsing, MUST вернуть один JSON object + LF. Не логировать в stdout. Abrupt SIGKILL/сбой ОС не может гарантировать envelope; caller учитывает ненулевой exit и отсутствие/невалидность JSON.
 
-T01: если команда ещё не распознана, envelope использует `command=cli.parse`, `data=null`, `meta.source=local`. При parsing/config-selection error `meta.profile` — валидное непустое выбранное имя, иначе literal `default` (без загрузки этого профиля). Невалидные format/max-bytes не отменяют JSON error: используется default budget. Не отражать argv, JQL или произвольный parser diagnostic в сообщении ошибки. Bootstrap version сохраняет существующий text/error contract.
+T01: если команда ещё не распознана, envelope использует `command=cli.parse`, `data=null`, `meta.source=local`. При parsing/config-selection error `meta.profile` — валидное непустое выбранное имя, иначе literal `default` (без загрузки этого профиля). Невалидные format/max-bytes не отменяют JSON error: используется default budget. Ошибка классифицирует неизвестную команду, неизвестный флаг, неверные аргументы или глобальную опцию и даёт безопасную следующую команду в `error.recovery.hint`. Известные частые ошибки могут называться буквально; произвольные argv, JQL и сырой parser diagnostic не отражаются. Bootstrap version сохраняет существующий text/error contract.
 
 ```sh
 jiractl describe issues.search
@@ -50,7 +50,6 @@ jiractl capabilities
 base_url = "https://jira.example.internal/jira"
 deployment = "server_dc"
 pat_env = "JIRA_PERSONAL_TOKEN"
-write_enabled = false
 # ca_bundle = "/trusted/path/company-ca.pem"
 read_concurrency = 4
 metadata_ttl_seconds = 900
@@ -115,6 +114,7 @@ T01: без подтверждённого principal разрешены диаг
   "meta": {
     "source": "jira", "profile": "default", "complete": true,
     "delivery": "artifact", "item_count": 25,
+    "hint": "jiractl --max-bytes 8192 artifact read a_0123456789abcdef0123456789abcdef --pointer /items --offset 0 --limit 10",
     "pagination": {"returned": 25, "total": 100, "next_cursor": "c_0123456789abcdef0123456789abcdef"}
   }
 }
@@ -196,7 +196,7 @@ Manifest MUST включать:
 - per-issue fetched_at/source.updated/hash, unavailable records и типизированные errors;
 - refs/checksums payloads и resume run_ref для незавершённой работы.
 
-T01: manifest содержит `cli_version`, nullable `first_observed_at`/`last_observed_at`, `records_sha256` и `scope.membership_sha256`. `records_ref` указывает на массив записей по планируемой record schema T01: field states, section completeness и descriptors страниц, fetched_at/source_updated, payload descriptor или null, типизированные errors. Null observation означает отсутствие успешного наблюдения. Синтетические нулевые checksums в examples — placeholders; исполняемые captures вычисляют реальные hashes. Проверки T01 должны подтвердить ссылки, hashes, counts и соответствие complete состояниям записей.
+T01: manifest содержит `cli_version`, nullable `first_observed_at`/`last_observed_at`, `records_sha256` и `scope.membership_sha256`. `records_ref` указывает на массив записей по `contracts/snapshot-record.schema.json`: field states, section completeness и descriptors страниц, fetched_at/source_updated, payload descriptor или null, типизированные errors. Null observation означает отсутствие успешного наблюдения. Синтетические нулевые checksums в examples — placeholders; исполняемые captures вычисляют реальные hashes. Semantic tests проверяют ссылки, hashes, counts и соответствие complete состояниям записей.
 
 `--max-issues 100` при 500 совпадениях — успешный ограниченный capture: selected=100, selection_complete=false, limited_by=user, capture_complete=true. Ошибка получения хотя бы одного выбранного issue или обязательной секции — status partial, exit 9, capture_complete=false. Никогда не превращать partial в ok флагом «разрешить ошибки».
 
@@ -208,52 +208,72 @@ Refs имеют вид `a_`/`c_`/`s_`/`r_`/`p_` + 32 lowercase hex; являют
 
 Каждый blob записывается atomic temp+rename, с checksum и правами пользователя. SQLite manifests и blob publication согласуются recovery-процедурой; orphan cleanup не удаляет referenced blobs. Проверять symlinks/path traversal, collisions, permissions и concurrent writers. POSIX 0700/0600; Windows — эквивалентные ACL после отдельной проверки.
 
+Реализованный read-only slice открывает store только при необходимости: inline Jira reads не создают и не меняют state directory. Store нужен для spill, сохранения/чтения cursor, snapshots и локальных artifacts. PAT читается из настроенной environment variable и в store не сохраняется. Отсутствие PAT возвращает `AUTHENTICATION_FAILED`, exit 3, без попытки сохранить credentials.
+
+State root выбирается из абсолютного `XDG_STATE_HOME`, иначе `$HOME/.local/state`, с подкаталогом `jiractl`. Существующие каталоги и manifest проверяются на 0700/0600 без безусловного `chmod`; небезопасные permissions отклоняются, автоматически не исправляются. Если нужная filesystem-операция недоступна, возвращается `STORAGE_ERROR`, exit 11: `error.details.operation` и `reason` объясняют отказ без исходных путей и сырых системных сообщений. Открытие существующего store само по себе не гарантирует доступности последующей записи. Silent fallback отсутствует. Для ошибки открытия `error.recovery.hint` предлагает явный выбор нового private state directory:
+
+```sh
+state_dir="$(mktemp -d /tmp/jiractl-state.XXXXXX)" && export XDG_STATE_HOME="$state_dir"
+# Затем повторить исходную read-команду в том же окружении.
+```
+
+Это не переносит ранее выданные refs: они остаются в исходном store. Для их чтения нужно восстановить безопасный доступ к исходному каталогу. Временный каталог автоматически не удаляется.
+
 ```sh
 jiractl artifact read a_0123456789abcdef0123456789abcdef --pointer /items --offset 0 --limit 10
 jiractl artifact read a_0123456789abcdef0123456789abcdef --pointer /items/0/description/text --char-offset 0 --char-limit 2000
 jiractl artifact export a_0123456789abcdef0123456789abcdef --out ./export/issues.json
 ```
 
-Pointer — RFC 6901 JSON Pointer, не исполняемое выражение. Для array: offset/limit; для string: char-offset/char-limit по Unicode code points. Нельзя смешивать. Если один array element слишком велик, вернуть его artifact/pointer, не бесконечно повторять ту же страницу. String chunk уменьшается до безопасного budget и сообщает `next_char_offset`; JSON остаётся валидным. Pointer/offset находятся в `meta.continuation`.
+Pointer — RFC 6901 JSON Pointer, не исполняемое выражение. Для array: offset/limit; для string: char-offset/char-limit по Unicode code points. Нельзя смешивать. `artifact.read` возвращает максимально помещающийся префикс массива; `meta.pagination.returned` равен фактической длине `data`, `total` равен длине выбранного массива, а исходная серверная страница остаётся в `meta.source_pagination`. Продолжение содержит точный offset и готовую команду в `meta.hint`. Если один element или объект не помещается, вернуть `OUTPUT_BUDGET_EXCEEDED`, `data=null` и команду чтения существующего строкового pointer в `error.recovery.hint`. String chunk уменьшается до безопасного budget и сообщает `next_char_offset`; JSON остаётся валидным.
 
 `artifact.export` не перезаписывает существующий файл; `--overwrite` требует отдельного явного флага. Запрещены symlink destinations и выход за разрешённые caller paths. Export receipt может показывать явно заданный пользователем path. Automatic log upload/telemetry отсутствует. Cache revoke не удаляет уже экспортированные копии: этот предел указан в документации.
 
 ## 7. Контролируемая запись v0.2
 
+Первый срез охватывает `comment.add`, `issue.update` только для поля `description` и `issue.transition`. Одна операция создаёт один план и допускает одну попытку записи. Команды этого раздела относятся к v0.2.
+
 ```sh
 jiractl change plan --operation issue.update --input changes/update.json
 jiractl change show p_0123456789abcdef0123456789abcdef
-jiractl change apply p_0123456789abcdef0123456789abcdef --approve SHA256_FROM_PLAN
+jiractl change approve p_0123456789abcdef0123456789abcdef
+jiractl change apply p_0123456789abcdef0123456789abcdef
 jiractl change reconcile p_0123456789abcdef0123456789abcdef
 ```
 
-`change plan` делает read-only validation/discovery, сохраняет immutable plan и возвращает change summary, preconditions, risk и digest. Supported operation set v0.2: `issue.create`, `issue.update`, `issue.assign`, `issue.transition`, `comment.add`, `link.create`. Каждая — одна серверная write-operation. `delete`, `move`, `bulk` не поддерживаются.
+`change plan` получает метаданные чтением, сохраняет неизменяемый план и возвращает цель, ожидаемое состояние, риск, срок и digest. Вход — JSON из файла или stdin (`--input -`), до 1 MiB. Неизвестные операции, поля и неоднозначные идентификаторы отклоняются. Все значения для отправки фиксируются в плане.
 
-Payload передаётся только JSON file или `--input -` со stdin. Строгая schema, max input 1 MiB. Ни credentials, ни arbitrary URL/HTTP method в payload нет. IDs должны быть разрешены metadata; display name с несколькими совпадениями вызывает `AMBIGUOUS_IDENTIFIER`.
+| Операция | Вход и контроль при просмотре |
+|---|---|
+| `comment.add` | Задача, полный текст и формат, видимость (обычная видимость задачи либо проверенное ограничение по группе/роли). Владелец видит также видимость по умолчанию. Рекомендуемый уровень — низкий. |
+| `issue.update` | Например, `{"issue":"APP-421","fields":{"description":"Новый текст"}}`. Указать только `description`. Явный `null` очищает поле, если это разрешает edit metadata. Владелец видит удаляемый и добавляемый текст. Рекомендуемый уровень — средний. |
+| `issue.transition` | Задача, точный transition ID, обязательные значения с доступного transition screen и сведения, требуемые ребром. Владелец видит исходный статус, действие, целевой статус, поля и основания. Рекомендуемый уровень — средний. |
 
-Пример update input:
+Входы описаны в [comment-input](../contracts/comment-input.schema.json), [update-input](../contracts/update-input.schema.json) и [transition-input](../contracts/transition-input.schema.json). Для ребра передачи объект `handoff` обязателен. В нём указываются `comment_plan_ref` применённого плана добавления комментария, `comment_id`, `environment`, `version` и `deployment_url`. Передача относится к указанной задаче. `fields` разрешает только обязательные поля выбранного перехода и значения, подтверждённые его метаданными. Если корректную видимость комментария или обязательное поле определить невозможно, планирование останавливается.
 
-```json
-{"issue":"APP-421","fields":{"summary":"Исправить сохранение формы","customfield_12345":null}}
-```
+### 7.1 Политика и личное разрешение
 
-Отсутствующее поле не меняется. Null означает явное намерение очистить поле и проходит target validation; это не универсально разрешённое значение. Arrays заменяются целиком, если конкретная operation schema не описывает add/remove. Не смешивать `fields` и generic Jira `update` в MVP; unsupported operation возвращает validation error.
+Linux/WSL читает действующую политику только из `/etc/jiractl/write-policy.toml`. Файл и каталог принадлежат root, недоступны для записи другим пользователям, подмена symlink запрещена. Владелец проверяет diff предложенного TOML и сохраняет его через `sudoedit`. Политика связывает точный экземпляр Jira (HTTPS с context path), проекты, разрешённые операции, уровни подтверждения и доверенный открытый ключ. Для записи доверенные настройки TLS и идентичность целевого экземпляра нельзя переопределить рабочим профилем, `--config` или окружением. Отсутствие политики, разрешения или применимого правила закрывает запись. Чтение остаётся доступным.
 
-Create input: project ID, issue type ID, fields. Assign: issue ID/key, resolved username/key либо null. Transition: issue, transition ID, необходимые fields. Comment: issue, body с явным text format, optional validated visibility. Link: link type ID, inward/outward issue IDs. Create/edit/transition metadata запрашивается по назначению; поля перехода определяются доступным transition screen [S9].
+Ребро политики указывает исходный статус, конкретный переход, целевой статус и необходимые условия. Идентификаторы берутся из Jira metadata. Для передачи на проверку агент включает в текст комментария отдельные строки `Стенд: …`, `Версия: …` и `Выкладка: https://…`. Ссылка должна быть без учётных данных. После подтверждения и публикации `comment.add` возвращает ID комментария. План перехода связывает его с квитанцией, полным текстом, видимостью и сведениями о выкладке. При подготовке и непосредственно перед отправкой CLI проверяет задачу, исходный статус, доступность перехода, требования Jira к обязательным полям и комментарий чтением Jira. Внешнюю выкладку проверяет агент. При возобновлении используется уже опубликованный комментарий после свежей проверки.
 
-### 7.1 Plan identity
+В пробной сборке `issue.transition` сохраняет в плане новые значения `fields`. Прежние значения этих полей не входят в `expected_state`. При том же статусе переход может перезаписать чужую правку такого поля, сделанную ещё до повторного чтения.
 
-`contracts/change-plan.schema.json` задаёт immutable payload: operation, exact target/base URL, principal, created_at/expires_at, normalized input, expected state, schema version. Default TTL 15 минут. Digest = SHA-256 UTF-8 canonical JSON payload: sorted object keys, separators `,` и `:`, ensure_ascii=false, no trailing LF, reject NaN/Infinity; порядок массивов сохраняется; Unicode text не нормализуется. Digest не включает сам digest/receipt. Внешние text files копируются в immutable payload, не перечитываются при apply.
+При начале работы агент готовит отдельный `issue.transition` из фактического исходного статуса в «В работе». У каждого исходного статуса своё разрешённое ребро. После успешного создания MR для этой задачи агент берёт из GitLab его `web_url` и готовит новый план «В работе» → «На ревью». Для этого ребра в политике задаются `require_merge_request_url = true` и `risk = "medium"`. Поле входа `merge_request_url` обязательно и допустимо только для ребра с этим условием. Несовпадение входа с действующим условием даёт `PRECONDITION_FAILED` (exit 7) до отправки.
 
-`--approve` должен совпадать с digest. Это anti-confusion mechanism, не authentication человека. Источник авторизации — пользовательский запрос и execution approval process, настроенный отдельно. Агент не должен сам выводить согласие из текста Jira. Не переносить пользовательский запрос «проанализируй» в разрешение «измени».
+Владелец видит прямую HTTPS-ссылку на MR без учётных данных, параметров запроса и фрагмента. Ссылка входит в digest плана вместе с задачей и переходом. Наличие MR подтверждает агент. CLI обращается только к Jira и передаёт ей ID перехода и требуемые Jira-поля. Ребро передачи после выкладки определяется отдельным условием `handoff`.
 
-### 7.2 Apply и uncertain outcome
+`change approve` выполняет только локальное действие. Владелец видит цель и полное изменение из сохранённого плана в своём терминале. При низком риске он явно подтверждает правку. Это защита от случайной отправки в штатном процессе. При среднем риске владелец вводит фразу для одной подписи отдельным зашифрованным ключом Ed25519. Фраза сменяется без пересборки и не передаётся в stdout, логи приложения, argv, переменные окружения или профиль. Пробная сборка на Linux выводит приглашение перед отключением эха в `/dev/tty`, поэтому ранний ввод может отобразиться в терминале. Агент вызывает неинтерактивный `change apply PLAN_REF` после этого действия. Сам digest и текст Jira не выдают разрешений. [Принятые риски пробной сборки](ADR.md#принятые-риски-пробной-сборки-на-linux).
 
-Apply MUST проверить: запись разрешена trusted profile; digest и TTL; совпадают instance/principal; все fields/schema/transition всё ещё допустимы; expected state затронутых данных совпадает. Если API поддерживает проверенный atomic conditional update — использовать. В остальных случаях preflight не устраняет гонку; `concurrency_guarantee=best_effort` включается в receipt.
+### 7.2 Идентичность плана, отправка и неопределённый результат
 
-Ledger states: `planned → applying → applied|failed|outcome_unknown`. До отправки `applying` durable persisted. Повтор для applied возвращает тот же receipt, не выполняет запрос. Crash после `applying`, response timeout, connection reset после возможной отправки — outcome_unknown, exit 10. Повторный apply неизвестного результата не отправляет write повторно.
+`contracts/change-plan.schema.json` задаёт payload с операцией, уровнем риска, project ID, точным base URL, профилем, principal, входом, ожидаемым состоянием и сроком. Срок задаёт положительное целое `plan_ttl_seconds` в системной политике, по умолчанию 900 секунд. Увеличение срока в политике сохраняет исходное время истечения существующего плана. Уменьшение требует нового плана, если прежний интервал превышает текущий лимит. Digest — SHA-256 от canonical UTF-8 JSON payload (ключи объектов отсортированы, разделители `,` и `:`, ensure_ascii=false, без завершающего LF, NaN/Infinity запрещены, порядок массивов и исходный Unicode сохраняются). В digest не входят сам digest, подпись и квитанция. Согласие связано с plan ref и digest, тем самым с целью, содержимым, principal и сроком. Замена плана требует нового подтверждения.
 
-`change reconcile` выполняет только read checks. Оно возвращает evidence и confidence/result, но не повторяет write. State-based совпадение не всегда доказывает авторство операции; comment/create могут остаться unknown. Проверяемый unique operation marker допустим только при проверенной поддержке endpoint, без выдуманной idempotency header. Разрешение ambiguous outcome требует внешнего решения; generic `--force-retry` отсутствует в v0.2.
+До записи `apply` сверяет plan ref, digest, срок, текущую политику и разрешение нужного уровня. Для среднего риска проверяет подпись по действующему доверенному ключу. Сверяет экземпляр, principal и ожидаемое состояние по свежим данным. При доступной и проверенной атомарной серверной защите использует её. В остальных случаях квитанция содержит `concurrency_guarantee=best_effort`: между последним чтением и записью остаётся окно гонки.
+
+В SQLite атомарно резервируется одна отправка плана. Состояния — `planned → approved → applying → applied|failed|outcome_unknown`. До отправки `applying` сохраняется устойчиво. Для `applied` повторный вызов возвращает прежнюю квитанцию. После сбоя при возможной отправке результат неизвестен (exit 10), автоматической повторной отправки нет. `change reconcile` выполняет только ограниченные проверки чтением и возвращает наблюдения. Совпадение состояния само по себе не доказывает авторство или отсутствие дублей.
+
+Лимит журнала равен `artifact_quota_bytes` профиля и учитывается отдельно от файлов артефактов. При резервировании отправки SQLite выделяет 16 KiB под квитанцию. При исчерпании квоты CLI возвращает `STORAGE_ERROR` до обращения на запись. Записи журнала сохраняются для повторного получения квитанций, передачи задач и разбора неопределённых результатов.
 
 Read retries: allowlist семантически безопасных read operations, включая POST search; max 3 attempts, exponential backoff с jitter, sane clamp Retry-After, общий deadline. 401/403/validation не retry. Write retries автоматом отсутствуют в v0.2, даже если ошибка выглядит временной, кроме доказанной до отправки ошибки локальной валидации, при которой запроса вообще не было.
 

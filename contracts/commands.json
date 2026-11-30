@@ -1,6 +1,6 @@
 {
   "schema_version": "jiractl.commands.v1",
-  "status": "proposed_not_implemented",
+  "status": "proposed",
   "global_options": {
     "profile": "default",
     "format": "json",
@@ -204,13 +204,20 @@
       "envelope_schema": "contracts/response.schema.json"
     },
     {
+      "id": "change.approve",
+      "syntax": "jiractl change approve PLAN_REF",
+      "stage": "v0.2",
+      "semantics": "local_write",
+      "options": [],
+      "data_model": "ChangeApproval",
+      "envelope_schema": "contracts/response.schema.json"
+    },
+    {
       "id": "change.apply",
       "syntax": "jiractl change apply PLAN_REF",
       "stage": "v0.2",
       "semantics": "jira_write",
-      "options": [
-        "--approve SHA256"
-      ],
+      "options": [],
       "data_model": "ChangeReceipt",
       "envelope_schema": "contracts/response.schema.json"
     },

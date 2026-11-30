@@ -1,0 +1,13 @@
+{
+  "revision": 1,
+  "inputs": {"primary_count": 100, "source_limit_count": 500, "search_cap": 7, "comment_cap": 50},
+  "hashes": {
+    "fields.json": "15f7327e818e6f20940d5dfcbc5ec32666d8be566717e5444c6270a27cbbea30",
+    "issue_edge.json": "2c5eb79c5124168b914c9e0381a717d4367caf4cb642a9daf6b16a4a312c3b3a",
+    "myself.json": "982587f9cb6281c62f147a29900d0edeecb7ecd771f4b7cc3a96f09d2d0f5fea",
+    "server_info.json": "8a59b9c9479bd4f45926191b36eada2eef6f320719a2692f8b7ddfcba9926675"
+  },
+  "case_ids": ["JM-A01", "JM-A02", "JM-A03", "JM-A04", "JM-A05", "JM-A06", "JM-A07", "JM-A08", "JM-A09", "JM-A10"],
+  "basis": "docs/SOURCES.md S9: Jira Server REST API 8.20.0",
+  "gaps": ["Does not prove Jira Server 8.20.13 patch behavior", "Attachment binary endpoints are excluded"]
+}
