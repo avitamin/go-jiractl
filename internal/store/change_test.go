@@ -3,7 +3,10 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -12,10 +15,18 @@ import (
 
 const testChangeRef = "p_0123456789abcdef0123456789abcdef"
 
+func testPlan(version, risk, operation string, protected bool) []byte {
+	fields := `{}`
+	if protected {
+		fields = `{"description":"changed"}`
+	}
+	return []byte(`{"payload":{"schema_version":"` + version + `","risk":"` + risk + `","operation":"` + operation + `","input":{"fields":` + fields + `}}}`)
+}
+
 func TestChangeLedgerPersistsImmutablePlanByProfile(t *testing.T) {
 	root := testRoot(t)
 	ctx := context.Background()
-	plan := []byte(`{"operation":"issue.update"}`)
+	plan := testPlan("jiractl.plan.v1", "medium", "issue.update", true)
 	s, err := Open(root, 4096)
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +44,7 @@ func TestChangeLedgerPersistsImmutablePlanByProfile(t *testing.T) {
 	}
 	defer s.Close()
 	rec, err := s.Change(ctx, testChangeRef, "one")
-	if err != nil || rec.State != "planned" || string(rec.Plan) != `{"operation":"issue.update"}` {
+	if err != nil || rec.State != "planned" || !bytes.Equal(rec.Plan, testPlan("jiractl.plan.v1", "medium", "issue.update", true)) {
 		t.Fatalf("persisted change: %+v %v", rec, err)
 	}
 	if _, err := s.Change(ctx, testChangeRef, "two"); code(err) != "INVALID_REFERENCE" {
@@ -50,6 +61,54 @@ func TestChangeLedgerPersistsImmutablePlanByProfile(t *testing.T) {
 	}
 }
 
+func TestChangeLedgerMigratesExistingSchemaWithoutBaseline(t *testing.T) {
+	root := testRoot(t)
+	dbPath := filepath.Join(root, "manifest.sqlite")
+	f, err := os.OpenFile(dbPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE change_ledger (
+		ref TEXT PRIMARY KEY,
+		profile TEXT NOT NULL,
+		state TEXT NOT NULL CHECK(state IN ('planned','approved','applying','applied','failed','outcome_unknown')),
+		plan BLOB NOT NULL CHECK(length(plan) BETWEEN 1 AND 67108864),
+		approval BLOB CHECK(approval IS NULL OR length(approval) BETWEEN 1 AND 1048576),
+		receipt BLOB CHECK(receipt IS NULL OR length(receipt) <= 16384)
+	)`)
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	plan, approval := testPlan("jiractl.plan.v1", "low", "comment.add", false), []byte(`signed`)
+	if _, err := db.Exec(`INSERT INTO change_ledger(ref,profile,state,plan,approval) VALUES(?,?,'approved',?,?)`, testChangeRef, "default", plan, approval); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(root, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rec, err := s.Change(context.Background(), testChangeRef, "default")
+	if err != nil || rec.State != "approved" || rec.Baseline != nil {
+		t.Fatalf("migrated record: %+v %v", rec, err)
+	}
+	if err := s.ReserveChange(context.Background(), rec, nil); err != nil {
+		t.Fatalf("reserve migrated v1 plan: %v", err)
+	}
+}
+
 func TestChangeLedgerConcurrentReserveAcrossStores(t *testing.T) {
 	root := testRoot(t)
 	ctx := context.Background()
@@ -63,7 +122,7 @@ func TestChangeLedgerConcurrentReserveAcrossStores(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Close()
-	plan, approval := []byte(`{"target":"APP-1"}`), []byte(`signed`)
+	plan, approval := testPlan("jiractl.plan.v1", "low", "comment.add", false), []byte(`signed`)
 	if err := first.SaveChange(ctx, testChangeRef, "default", plan); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +141,7 @@ func TestChangeLedgerConcurrentReserveAcrossStores(t *testing.T) {
 		go func(s *Store) {
 			defer wg.Done()
 			<-start
-			errs <- s.ReserveChange(ctx, rec)
+			errs <- s.ReserveChange(ctx, rec, nil)
 		}(current)
 	}
 	close(start)
@@ -112,6 +171,153 @@ func TestChangeLedgerConcurrentReserveAcrossStores(t *testing.T) {
 	}
 }
 
+func TestChangeLedgerReservationMatrix(t *testing.T) {
+	tests := []struct {
+		name      string
+		version   string
+		risk      string
+		operation string
+		protected bool
+		approved  bool
+		wantOK    bool
+	}{
+		{name: "v2 low planned", version: "jiractl.plan.v2", risk: "low", operation: "comment.add", wantOK: true},
+		{name: "v2 low protected planned", version: "jiractl.plan.v2", risk: "low", operation: "issue.update", protected: true},
+		{name: "v2 medium planned", version: "jiractl.plan.v2", risk: "medium", operation: "comment.add"},
+		{name: "v1 low planned", version: "jiractl.plan.v1", risk: "low", operation: "comment.add"},
+		{name: "v2 low approved", version: "jiractl.plan.v2", risk: "low", operation: "comment.add", approved: true},
+		{name: "v1 low protected approved", version: "jiractl.plan.v1", risk: "low", operation: "issue.update", protected: true, approved: true},
+		{name: "v1 low approved", version: "jiractl.plan.v1", risk: "low", operation: "comment.add", approved: true, wantOK: true},
+		{name: "v1 medium protected approved", version: "jiractl.plan.v1", risk: "medium", operation: "issue.update", protected: true, approved: true, wantOK: true},
+		{name: "v2 medium protected approved", version: "jiractl.plan.v2", risk: "medium", operation: "issue.update", protected: true, approved: true, wantOK: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, err := Open(testRoot(t), 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			plan := testPlan(tt.version, tt.risk, tt.operation, tt.protected)
+			if err := s.SaveChange(ctx, testChangeRef, "default", plan); err != nil {
+				t.Fatal(err)
+			}
+			if tt.approved {
+				if err := s.ApproveChange(ctx, testChangeRef, "default", plan, []byte(`signed`)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec, err := s.Change(ctx, testChangeRef, "default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = s.ReserveChange(ctx, rec, []byte(`{"comment_ids":["11"]}`))
+			if tt.wantOK && err != nil {
+				t.Fatalf("eligible reservation failed: %v", err)
+			}
+			if !tt.wantOK && changeReason(err) != "reservation_plan_ineligible" {
+				t.Fatalf("ineligible reservation result: %v", err)
+			}
+		})
+	}
+}
+
+func TestChangeLedgerPlannedReservationPersistsWinningBaselineAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	root := testRoot(t)
+	plan := testPlan("jiractl.plan.v2", "low", "issue.transition", false)
+	first, err := Open(root, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Open(root, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.SaveChange(ctx, testChangeRef, "default", plan); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := first.Change(ctx, testChangeRef, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baselines := [][]byte{[]byte(`{"comment_ids":["11"],"complete":true}`), []byte(`{"comment_ids":["22"],"complete":false}`)}
+	type result struct {
+		baseline []byte
+		err      error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	var wg sync.WaitGroup
+	for i, current := range []*Store{first, second} {
+		wg.Add(1)
+		go func(s *Store, baseline []byte) {
+			defer wg.Done()
+			<-start
+			results <- result{baseline: baseline, err: s.ReserveChange(ctx, rec, baseline)}
+		}(current, baselines[i])
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	var winner []byte
+	claimed := 0
+	for got := range results {
+		if got.err == nil {
+			winner = got.baseline
+		} else if changeReason(got.err) == "already_claimed" {
+			claimed++
+		} else {
+			t.Fatalf("unexpected reservation result: %v", got.err)
+		}
+	}
+	if len(winner) == 0 || claimed != 1 {
+		t.Fatalf("winner=%q claimed=%d", winner, claimed)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(root, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	stored, err := reopened.Change(ctx, testChangeRef, "default")
+	if err != nil || stored.State != "applying" || !bytes.Equal(stored.Baseline, winner) {
+		t.Fatalf("persisted winner: %+v winner=%q err=%v", stored, winner, err)
+	}
+}
+
+func TestChangeLedgerBaselineQuotaFailureIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	plan := testPlan("jiractl.plan.v2", "low", "issue.transition", false)
+	baseline := []byte(`{"comment_ids":["11"],"complete":true}`)
+	quota := int64(changeRowOverheadBytes + len(plan) + maxChangeReceiptBytes + len(baseline) - 1)
+	s, err := Open(testRoot(t), quota)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SaveChange(ctx, testChangeRef, "default", plan); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := s.Change(ctx, testChangeRef, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReserveChange(ctx, rec, baseline); code(err) != "STORAGE_ERROR" || changeReason(err) != "change_quota_exceeded" {
+		t.Fatalf("reservation quota: %v", err)
+	}
+	stored, err := s.Change(ctx, testChangeRef, "default")
+	if err != nil || stored.State != "planned" || stored.Receipt != nil || stored.Baseline != nil {
+		t.Fatalf("quota failure changed record: %+v %v", stored, err)
+	}
+}
+
 func TestChangeLedgerTerminalStatesCannotReplay(t *testing.T) {
 	for _, terminal := range []string{"applied", "failed", "outcome_unknown"} {
 		t.Run(terminal, func(t *testing.T) {
@@ -121,7 +327,7 @@ func TestChangeLedgerTerminalStatesCannotReplay(t *testing.T) {
 			}
 			defer s.Close()
 			ctx := context.Background()
-			plan, approval, receipt := []byte(`{"target":"APP-1"}`), []byte(`signed`), []byte(`{"attempt":1}`)
+			plan, approval, receipt := testPlan("jiractl.plan.v1", "low", "comment.add", false), []byte(`signed`), []byte(`{"attempt":1}`)
 			if err := s.SaveChange(ctx, testChangeRef, "default", plan); err != nil {
 				t.Fatal(err)
 			}
@@ -132,13 +338,13 @@ func TestChangeLedgerTerminalStatesCannotReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := s.ReserveChange(ctx, rec); err != nil {
+			if err := s.ReserveChange(ctx, rec, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.FinishChange(ctx, rec.Ref, rec.Profile, terminal, receipt); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.ReserveChange(ctx, rec); changeReason(err) != map[bool]string{true: "already_applied", false: "already_claimed"}[terminal == "applied"] {
+			if err := s.ReserveChange(ctx, rec, nil); changeReason(err) != map[bool]string{true: "already_applied", false: "already_claimed"}[terminal == "applied"] {
 				t.Fatalf("replay reserve: %v", err)
 			}
 			if err := s.ApproveChange(ctx, rec.Ref, rec.Profile, plan, approval); changeReason(err) != map[bool]string{true: "already_applied", false: "already_claimed"}[terminal == "applied"] {
@@ -154,7 +360,7 @@ func TestChangeLedgerTerminalStatesCannotReplay(t *testing.T) {
 
 func TestChangeLedgerQuotaDeniesReservationBeforeApplying(t *testing.T) {
 	ctx := context.Background()
-	plan, approval := []byte(`{"target":"APP-1"}`), []byte(`signed`)
+	plan, approval := testPlan("jiractl.plan.v1", "low", "comment.add", false), []byte(`signed`)
 	quota := int64(changeRowOverheadBytes + len(plan) + len(approval) + maxChangeReceiptBytes - 1)
 	s, err := Open(testRoot(t), quota)
 	if err != nil {
@@ -171,7 +377,7 @@ func TestChangeLedgerQuotaDeniesReservationBeforeApplying(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReserveChange(ctx, rec); code(err) != "STORAGE_ERROR" || changeReason(err) != "change_quota_exceeded" {
+	if err := s.ReserveChange(ctx, rec, nil); code(err) != "STORAGE_ERROR" || changeReason(err) != "change_quota_exceeded" {
 		t.Fatalf("reservation quota: %v", err)
 	}
 	stored, err := s.Change(ctx, testChangeRef, "default")
@@ -183,7 +389,7 @@ func TestChangeLedgerQuotaDeniesReservationBeforeApplying(t *testing.T) {
 func TestChangeLedgerQuotaReservationIsAtomicAcrossStores(t *testing.T) {
 	ctx := context.Background()
 	root := testRoot(t)
-	plan, approval := []byte(`{"target":"APP-1"}`), []byte(`signed`)
+	plan, approval := testPlan("jiractl.plan.v1", "low", "comment.add", false), []byte(`signed`)
 	quota := int64(2*(changeRowOverheadBytes+len(plan)+len(approval)) + maxChangeReceiptBytes)
 	first, err := Open(root, quota)
 	if err != nil {
@@ -217,7 +423,7 @@ func TestChangeLedgerQuotaReservationIsAtomicAcrossStores(t *testing.T) {
 		go func(s *Store, rec ChangeRecord) {
 			defer wg.Done()
 			<-start
-			errs <- s.ReserveChange(ctx, rec)
+			errs <- s.ReserveChange(ctx, rec, nil)
 		}(current, records[i])
 	}
 	close(start)
@@ -251,7 +457,7 @@ func TestChangeLedgerQuotaReservationIsAtomicAcrossStores(t *testing.T) {
 
 func TestChangeLedgerRetainsTerminalRowsAgainstQuota(t *testing.T) {
 	ctx := context.Background()
-	plan, approval := []byte(`{"target":"APP-1"}`), []byte(`signed`)
+	plan, approval := testPlan("jiractl.plan.v1", "low", "comment.add", false), []byte(`signed`)
 	receipt := bytes.Repeat([]byte{'r'}, maxChangeReceiptBytes)
 	secondPlan := []byte(`{"target":"APP-2"}`)
 	quota := int64(changeRowOverheadBytes + len(plan) + len(approval) + len(receipt) + changeRowOverheadBytes + len(secondPlan) - 1)
@@ -270,7 +476,7 @@ func TestChangeLedgerRetainsTerminalRowsAgainstQuota(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReserveChange(ctx, rec); err != nil {
+	if err := s.ReserveChange(ctx, rec, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.FinishChange(ctx, rec.Ref, rec.Profile, "outcome_unknown", receipt); err != nil {
@@ -292,7 +498,7 @@ func TestChangeLedgerOversizeReceiptLeavesApplyingNonReplayable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	plan, approval := []byte(`{"target":"APP-1"}`), []byte(`signed`)
+	plan, approval := testPlan("jiractl.plan.v1", "low", "comment.add", false), []byte(`signed`)
 	if err := s.SaveChange(ctx, testChangeRef, "default", plan); err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +509,7 @@ func TestChangeLedgerOversizeReceiptLeavesApplyingNonReplayable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReserveChange(ctx, rec); err != nil {
+	if err := s.ReserveChange(ctx, rec, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.FinishChange(ctx, rec.Ref, rec.Profile, "applied", make([]byte, maxChangeReceiptBytes+1)); changeReason(err) != "receipt_size" {
@@ -313,7 +519,7 @@ func TestChangeLedgerOversizeReceiptLeavesApplyingNonReplayable(t *testing.T) {
 	if err != nil || stored.State != "applying" || stored.Receipt != nil {
 		t.Fatalf("oversize failure changed applying state: %+v %v", stored, err)
 	}
-	if err := s.ReserveChange(ctx, rec); changeReason(err) != "already_claimed" {
+	if err := s.ReserveChange(ctx, rec, nil); changeReason(err) != "already_claimed" {
 		t.Fatalf("applying change replayed: %v", err)
 	}
 }

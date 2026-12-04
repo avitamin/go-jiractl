@@ -10,6 +10,34 @@ import (
 	"github.com/avitamin/go-jiractl/internal/testenv"
 )
 
+func TestReconcileIncompleteEvidenceProducesPartialResult(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		evidence map[string]any
+		partial  bool
+	}{
+		{name: "issue read failed", evidence: map[string]any{"status_read_error": "TRANSPORT_FAILED"}, partial: true},
+		{name: "identity read failed", evidence: map[string]any{"comment_observation": "read_unavailable"}, partial: true},
+		{name: "comment scan incomplete", evidence: map[string]any{"comment_observation": "incomplete_read"}, partial: true},
+		{name: "baseline incomplete", evidence: map[string]any{"comment_observation": "incomplete_baseline"}, partial: true},
+		{name: "standalone comment scan failed without baseline", evidence: map[string]any{"comment_observation": "no_baseline", "complete": false}, partial: true},
+		{name: "compound handoff lost baseline", evidence: map[string]any{"comment_observation": "no_baseline", "complete": true, "observed_status_id": "20"}, partial: true},
+		{name: "standalone comment fully read without baseline", evidence: map[string]any{"comment_observation": "no_baseline", "complete": true}, partial: false},
+		{name: "mismatch observed", evidence: map[string]any{"matches": false}, partial: false},
+		{name: "comment absent after full read", evidence: map[string]any{"comment_observation": "no_match", "complete": true}, partial: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := reconcileResponse("change.reconcile", "default", tc.evidence)
+			if got := r.Status == "partial"; got != tc.partial {
+				t.Fatalf("status=%q evidence=%#v", r.Status, tc.evidence)
+			}
+			if tc.partial && (r.Error == nil || r.Error.Code != "PARTIAL_RESULT" || r.Error.Exit != 9 || r.Meta.Complete) {
+				t.Fatalf("partial response=%#v", r)
+			}
+		})
+	}
+}
+
 func TestWritePreviewCommandDiscovery(t *testing.T) {
 	testenv.Isolate(t)
 	var out, stderr bytes.Buffer

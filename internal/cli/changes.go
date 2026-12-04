@@ -48,13 +48,13 @@ func changeInput(path string, stdin io.Reader) ([]byte, error) {
 }
 
 func (i *invocation) registerChanges() {
-	group := &cobra.Command{Use: "change", Short: "Prepare, confirm and apply one exact Jira change"}
+	group := &cobra.Command{Use: "change", Short: "Plan and apply one policy-authorized Jira change"}
 	plan := &cobra.Command{Use: "plan --operation OP --input PATH|-", Short: "Read Jira and save an immutable plan with the policy's expiry", Args: cobra.NoArgs}
 	plan.Long = "Read Jira and save an immutable plan with the policy's expiry. " +
-		"For a code-review transition include merge_request_url from the MR confirmed by the agent in GitLab. " +
+		"For QA, verify the deployed release and include handoff.comment in the transition input. For a code-review transition include merge_request_url from the MR confirmed by the agent in GitLab. " +
 		"Use metadata transitions KEY for the current transition ID and required Jira fields."
 	var op, path string
-	plan.Flags().StringVar(&op, "operation", "", "comment.add, issue.update (description), or issue.transition")
+	plan.Flags().StringVar(&op, "operation", "", "comment.add, issue.update (summary and/or description), or issue.transition")
 	plan.Flags().StringVar(&path, "input", "", "JSON input file or - for stdin (up to 1 MiB)")
 	_ = plan.MarkFlagRequired("operation")
 	_ = plan.MarkFlagRequired("input")
@@ -77,8 +77,8 @@ func (i *invocation) registerChanges() {
 	group.AddCommand(plan)
 	for _, action := range []struct{ name, short string }{
 		{"show", "Read the saved plan and its local state"},
-		{"approve", "Review and confirm the full plan in your own terminal"},
-		{"apply", "Send the approved operation once or return its existing receipt"},
+		{"approve", "Sign a medium-risk plan in your terminal; trusted v2 low needs no approval"},
+		{"apply", "Send once (trusted v2 low or owner-approved), or return the saved receipt"},
 		{"reconcile", "Read Jira evidence for this plan without sending another change"},
 	} {
 		id := "change." + action.name
@@ -96,7 +96,6 @@ func (i *invocation) registerChanges() {
 			}
 			i.ns = ns
 			var data any
-			source := "local"
 			switch action.name {
 			case "show":
 				data, err = svc.Show(ctx, args[0])
@@ -105,17 +104,51 @@ func (i *invocation) registerChanges() {
 			case "apply":
 				data, err = svc.Apply(ctx, args[0])
 			case "reconcile":
-				source = "jira"
-				data, err = svc.Reconcile(ctx, args[0])
+				evidence, err := svc.Reconcile(ctx, args[0])
+				if err != nil {
+					return domain.Response{}, err
+				}
+				return reconcileResponse(id, ns.Profile, evidence), nil
 			}
 			if err != nil {
 				return domain.Response{}, err
 			}
-			return domain.Success(id, ns.Profile, source, data), nil
+			return domain.Success(id, ns.Profile, "local", data), nil
 		})
 		group.AddCommand(cmd)
 	}
 	i.root.AddCommand(group)
+}
+
+func reconcileResponse(command, profile string, data map[string]any) domain.Response {
+	r := domain.Success(command, profile, "jira", data)
+	if reconcileIncomplete(data) {
+		r.Status = "partial"
+		r.Meta.Complete = false
+		r.Error = domain.Failure("PARTIAL_RESULT", "Jira reconciliation is incomplete", 9)
+	}
+	return r
+}
+
+func reconcileIncomplete(evidence map[string]any) bool {
+	if _, failed := evidence["status_read_error"]; failed {
+		return true
+	}
+	if complete, reported := evidence["complete"].(bool); reported && !complete {
+		return true
+	}
+	switch evidence["comment_observation"] {
+	case "read_unavailable", "incomplete_baseline", "incomplete_read":
+		return true
+	case "no_baseline":
+		// A handoff transition requires the pre-send baseline to distinguish
+		// the comment sent by this plan. Successful status observation marks
+		// this as a compound transition rather than standalone comment.add.
+		_, compound := evidence["observed_status_id"]
+		return compound
+	default:
+		return false
+	}
 }
 
 func (i *invocation) registerMetadata() {

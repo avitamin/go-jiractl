@@ -65,11 +65,12 @@ to_status_id = "REPLACE_WITH_CODE_REVIEW_STATUS_ID"
 risk = "medium"
 require_merge_request_url = true
 
-# Передача после выкладки требует опубликованный comment.add той же задачи.
+# После проверки выкладки QA требует также comment.add этого проекта.
+# До установки проверьте все low-правила: v2 разрешает apply без TTY.
 [[sites.projects.rules]]
 operation = "issue.transition"
 from_status_id = "REPLACE_WITH_FROM_STATUS_ID"
 transition_id = "REPLACE_WITH_TRANSITION_ID"
 to_status_id = "REPLACE_WITH_TO_STATUS_ID"
-risk = "medium"
+risk = "low"
 handoff = true

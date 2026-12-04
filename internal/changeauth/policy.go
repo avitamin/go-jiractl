@@ -202,7 +202,7 @@ func load(path string, files secureLoader) (*Policy, error) {
 		p.sites = append(p.sites, s)
 	}
 
-	if medium {
+	if medium || cfg.Approval != (approvalConfig{}) {
 		if !filepath.IsAbs(cfg.Approval.PrivateKeyPath) {
 			return nil, denied("medium-risk approval key path is unsafe")
 		}
@@ -355,6 +355,9 @@ func (p *Policy) Approve(ctx context.Context, risk string, message, preview []by
 	}
 	if err := domain.ContextError(ctx.Err()); err != nil {
 		return nil, err
+	}
+	if risk == "medium" && (len(p.trustedPublicKey) != ed25519.PublicKeySize || p.privateKeyPath == "") {
+		return nil, denied("medium-risk approval key is unavailable")
 	}
 	terminal, err := p.openTerminal(ctx)
 	if err != nil {

@@ -184,6 +184,7 @@
     },
     {
       "id": "change.plan",
+      "description": "Save a v2 plan including policy rules and previous values of protected fields.",
       "syntax": "jiractl change plan",
       "stage": "v0.2",
       "semantics": "read",
@@ -205,6 +206,7 @@
     },
     {
       "id": "change.approve",
+      "description": "Sign the full medium-risk plan. A trusted v2 low plan stays planned.",
       "syntax": "jiractl change approve PLAN_REF",
       "stage": "v0.2",
       "semantics": "local_write",
@@ -214,6 +216,7 @@
     },
     {
       "id": "change.apply",
+      "description": "Send once from planned for trusted v2 low, otherwise from approved. Return the saved receipt on replay.",
       "syntax": "jiractl change apply PLAN_REF",
       "stage": "v0.2",
       "semantics": "jira_write",
@@ -223,6 +226,7 @@
     },
     {
       "id": "change.reconcile",
+      "description": "Read current fields, status and visible matching comment IDs separately from the immutable receipt.",
       "syntax": "jiractl change reconcile PLAN_REF",
       "stage": "v0.2",
       "semantics": "read",

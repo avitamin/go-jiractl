@@ -133,7 +133,7 @@ func TestFirstWriteSlice(t *testing.T) {
 		{map[string]any{"description": "новое описание"}, true},
 		{map[string]any{"description": nil}, true},
 		{map[string]any{}, false},
-		{map[string]any{"summary": "другой заголовок"}, false},
+		{map[string]any{"summary": "другой заголовок"}, true},
 		{map[string]any{"description": nil, "assignee": nil}, false},
 		{map[string]any{"description": 42.0}, false},
 	} {
@@ -206,5 +206,39 @@ func TestPlanRequiresMatchingOperationInput(t *testing.T) {
 		if err := s.Validate(plan); (err == nil) != tc.valid {
 			t.Errorf("%s with %v: valid=%t, got %v", tc.op, tc.input, tc.valid, err)
 		}
+	}
+}
+
+func TestV2PlanRequiresHandoffRules(t *testing.T) {
+	s := schema(t, "change-plan")
+	data, err := os.ReadFile(filepath.Join("..", "examples", "change.plan.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan map[string]any
+	if err := json.Unmarshal(data, &plan); err != nil {
+		t.Fatal(err)
+	}
+	p := plan["payload"].(map[string]any)
+	p["schema_version"] = "jiractl.plan.v2"
+	p["operation"] = "issue.transition"
+	p["expected_state"] = map[string]any{"issue_id": "10421", "from_status_id": "10", "to_status_id": "20"}
+	p["input"] = map[string]any{
+		"issue": "APP-421", "transition_id": "31",
+		"handoff": map[string]any{
+			"environment": "stage", "version": "1", "deployment_url": "https://example.invalid/release",
+			"comment": map[string]any{"format": "plain", "body": "Стенд: stage\nВерсия: 1\nВыкладка: https://example.invalid/release"},
+		},
+	}
+	p["rules"] = []any{
+		map[string]any{"operation": "issue.transition", "from_status_id": "10", "transition_id": "31", "to_status_id": "20", "risk": "medium", "handoff": true, "require_merge_request_url": false},
+		map[string]any{"operation": "comment.add", "from_status_id": "", "transition_id": "", "to_status_id": "", "risk": "low", "handoff": false, "require_merge_request_url": false},
+	}
+	if err := s.Validate(plan); err != nil {
+		t.Fatal(err)
+	}
+	delete(p, "rules")
+	if err := s.Validate(plan); err == nil {
+		t.Fatal("accepted v2 plan without rules")
 	}
 }

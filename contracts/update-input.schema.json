@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "issue.update input v1",
+  "title": "issue.update input v2",
   "type": "object",
   "required": [
     "issue",
@@ -14,11 +14,20 @@
     },
     "fields": {
       "type": "object",
-      "required": ["description"],
       "properties": {
-        "description": { "type": ["string", "null"] }
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "minProperties": 1
     }
   },
   "additionalProperties": false,

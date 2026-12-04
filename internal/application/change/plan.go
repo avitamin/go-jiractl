@@ -19,6 +19,19 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 )
 
+const planV1 = "jiractl.plan.v1"
+const planV2 = "jiractl.plan.v2"
+
+type policyRule struct {
+	Operation  string `json:"operation"`
+	From       string `json:"from_status_id"`
+	Transition string `json:"transition_id"`
+	To         string `json:"to_status_id"`
+	Risk       string `json:"risk"`
+	Handoff    bool   `json:"handoff"`
+	RequireMR  bool   `json:"require_merge_request_url"`
+}
+
 const MaxInput = 1 << 20
 
 type Plan struct {
@@ -39,6 +52,7 @@ type Payload struct {
 	Expires     time.Time      `json:"expires_at"`
 	Input       map[string]any `json:"input"`
 	Expected    map[string]any `json:"expected_state"`
+	Rules       []policyRule   `json:"rules,omitempty"`
 	Concurrency string         `json:"concurrency_guarantee"`
 }
 
@@ -47,10 +61,14 @@ func denied(message string) error  { return domain.Failure("POLICY_DENIED", mess
 func stale(message string) error   { return domain.Failure("PRECONDITION_FAILED", message, 7) }
 
 func ParseInput(op string, raw []byte) (map[string]any, error) {
+	return parseVersionInput(planV2, op, raw)
+}
+
+func parseVersionInput(version, op string, raw []byte) (map[string]any, error) {
 	schemas := map[string]string{"issue.update": "update-input", "comment.add": "comment-input", "issue.transition": "transition-input"}
 	name, ok := schemas[op]
 	if !ok {
-		return nil, invalid("supported operations: issue.update (description), comment.add, issue.transition")
+		return nil, invalid("supported operations: issue.update (summary, description), comment.add, issue.transition")
 	}
 	if len(raw) > MaxInput || !utf8.Valid(raw) || !validEscapedUnicode(raw) {
 		return nil, invalid("input must be UTF-8 JSON up to 1 MiB")
@@ -67,6 +85,9 @@ func ParseInput(op string, raw []byte) (map[string]any, error) {
 	input, ok := value.(map[string]any)
 	if !ok {
 		return nil, invalid("expected a JSON object")
+	}
+	if version == planV1 && op != "comment.add" {
+		name += "-v1"
 	}
 	schemaBytes, err := contracts.Files.ReadFile(name + ".schema.json")
 	if err != nil {
@@ -290,15 +311,19 @@ func (p Plan) preview() ([]byte, error) {
 	b.WriteString("Plan " + p.Ref + "  SHA-256 " + p.Digest + "\n")
 	b.WriteString("Jira " + strconv.QuoteToGraphic(p.Payload.BaseURL) + "  issue " + strconv.QuoteToGraphic(str(p.Payload.Expected, "issue_key")) +
 		"  operation " + p.Payload.Operation + "  risk " + p.Payload.Risk + "\n")
-	if p.Payload.Operation == "issue.update" {
-		fields, _ := p.Payload.Input["fields"].(map[string]any)
+	fields, _ := p.Payload.Input["fields"].(map[string]any)
+	for _, field := range []string{"summary", "description"} {
+		next, ok := fields[field]
+		if !ok {
+			continue
+		}
 		for _, line := range []struct {
 			prefix string
 			value  any
-		}{{"-", p.Payload.Expected["description"]}, {"+", fields["description"]}} {
-			b.WriteString(line.prefix + " description:\n")
-			if s, ok := line.value.(string); ok {
-				writeReviewLines(&b, line.prefix+" ", s)
+		}{{"-", p.Payload.Expected[field]}, {"+", next}} {
+			b.WriteString(line.prefix + " " + field + ":\n")
+			if v, ok := line.value.(string); ok {
+				writeReviewLines(&b, line.prefix+" ", v)
 			} else {
 				b.WriteString(line.prefix + " null\n")
 			}
@@ -306,14 +331,7 @@ func (p Plan) preview() ([]byte, error) {
 	}
 	switch p.Payload.Operation {
 	case "comment.add":
-		b.WriteString("Comment visibility: ")
-		if visibility, ok := p.Payload.Input["visibility"].(map[string]any); ok {
-			b.WriteString(str(visibility, "type") + " " + strconv.QuoteToGraphic(str(visibility, "value")) + "\n")
-		} else {
-			b.WriteString("issue default (no additional group or role restriction)\n")
-		}
-		b.WriteString("Comment body:\n")
-		writeReviewLines(&b, "  ", str(p.Payload.Input, "body"))
+		writeCommentPreview(&b, p.Payload.Input)
 	case "issue.transition":
 		state := p.Payload.Expected
 		fmt.Fprintf(&b, "From %q (%q) via %q (%q) to %q (%q)\n",
@@ -335,8 +353,12 @@ func (p Plan) preview() ([]byte, error) {
 		if handoff, ok := p.Payload.Input["handoff"].(map[string]any); ok {
 			fmt.Fprintf(&b, "Deployment reported by agent: environment %q, version %q, URL %q\n",
 				str(handoff, "environment"), str(handoff, "version"), str(handoff, "deployment_url"))
-			fmt.Fprintf(&b, "Published Jira comment %q checked by jiractl:\n", str(state, "comment_id"))
-			writeReviewLines(&b, "  ", str(state, "comment_body"))
+			if comment, ok := handoff["comment"].(map[string]any); ok {
+				writeCommentPreview(&b, comment)
+			} else {
+				fmt.Fprintf(&b, "Published Jira comment %q checked by jiractl:\n", str(state, "comment_id"))
+				writeReviewLines(&b, "  ", str(state, "comment_body"))
+			}
 		}
 	}
 	b.WriteString("Plan payload:\n")
@@ -350,4 +372,15 @@ func (p Plan) preview() ([]byte, error) {
 	}
 	b.WriteString("\n")
 	return []byte(b.String()), nil
+}
+
+func writeCommentPreview(b *strings.Builder, input map[string]any) {
+	b.WriteString("Comment visibility: ")
+	if visibility, ok := input["visibility"].(map[string]any); ok {
+		b.WriteString(str(visibility, "type") + " " + strconv.QuoteToGraphic(str(visibility, "value")) + "\n")
+	} else {
+		b.WriteString("issue default (no additional group or role restriction)\n")
+	}
+	b.WriteString("Comment body:\n")
+	writeReviewLines(b, "  ", str(input, "body"))
 }

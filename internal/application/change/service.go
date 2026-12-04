@@ -10,6 +10,8 @@ import (
 	"errors"
 	"maps"
 	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	jirahttp "github.com/avitamin/go-jiractl/internal/adapters/http"
@@ -106,14 +108,14 @@ func (s *Service) Plan(ctx context.Context, op string, raw []byte) (Plan, error)
 	}
 	now := s.now().UTC()
 	p := Plan{Ref: "p_" + hex.EncodeToString(id[:]), Payload: Payload{
-		Version: "jiractl.plan.v1", Operation: op, ProjectID: str(state, "project_id"), BaseURL: s.profile.BaseURL,
+		Version: planV2, Operation: op, ProjectID: str(state, "project_id"), BaseURL: s.profile.BaseURL,
 		Principal: principal, Profile: s.profile.Name, Created: now, Expires: now.Add(auth.ttl), Input: input,
 		Expected: state, Concurrency: "best_effort"}}
-	rule, err := s.ruleFor(ctx, p, auth)
+	rules, risk, err := s.resolve(ctx, p, auth)
 	if err != nil {
 		return Plan{}, err
 	}
-	p.Payload.Risk = rule.Risk
+	p.Payload.Rules, p.Payload.Risk = rules, risk
 	p.Digest, err = p.hash()
 	if err != nil {
 		return Plan{}, err
@@ -141,9 +143,17 @@ func (s *Service) load(ctx context.Context, ref string) (store.ChangeRecord, Pla
 		return rec, p, denied("stored plan is invalid")
 	}
 	hash, err := p.hash()
-	if err != nil || p.Ref != ref || p.Payload.Profile != s.profile.Name || p.Payload.BaseURL != s.profile.BaseURL || p.Digest != hash || p.Payload.Version != "jiractl.plan.v1" {
+	if err != nil || p.Ref != ref || p.Payload.Profile != s.profile.Name || p.Payload.BaseURL != s.profile.BaseURL || p.Digest != hash || (p.Payload.Version != planV1 && p.Payload.Version != planV2) || (p.Payload.Version == planV1 && p.Payload.Rules != nil) {
 		return rec, p, denied("plan identity, profile, target or digest mismatch")
 	}
+	raw, err := canonical(p.Payload.Input)
+	if err != nil {
+		return rec, p, denied("invalid stored input")
+	}
+	if _, err = parseVersionInput(p.Payload.Version, p.Payload.Operation, raw); err != nil {
+		return rec, p, err
+	}
+
 	return rec, p, nil
 }
 
@@ -168,9 +178,9 @@ func (s *Service) ruleFor(ctx context.Context, p Plan, auth access) (changeauth.
 	}
 	handoff, provided := in["handoff"].(map[string]any)
 	if rule.Handoff && !provided {
-		return rule, stale("this transition requires a published handoff comment")
+		return rule, stale("this transition requires a handoff comment")
 	}
-	if provided {
+	if provided && p.Payload.Version == planV1 {
 		rec, comment, err := s.load(ctx, str(handoff, "comment_plan_ref"))
 		if err != nil {
 			return rule, err
@@ -189,17 +199,81 @@ func (s *Service) ruleFor(ctx context.Context, p Plan, auth access) (changeauth.
 	return rule, nil
 }
 
+func (p Plan) trustedLow() bool {
+	return p.Payload.Version == planV2 && p.Payload.Risk == "low"
+}
+
+func (p Plan) inlineComment() map[string]any {
+	handoff, _ := p.Payload.Input["handoff"].(map[string]any)
+	comment, _ := handoff["comment"].(map[string]any)
+	return comment
+}
+
+func (s *Service) resolve(ctx context.Context, p Plan, auth access) ([]policyRule, string, error) {
+	rule, err := s.ruleFor(ctx, p, auth)
+	if err != nil {
+		return nil, "", err
+	}
+	state, in := p.Payload.Expected, p.Payload.Input
+	rules := []policyRule{{p.Payload.Operation, str(state, "from_status_id"), str(in, "transition_id"), str(state, "to_status_id"), rule.Risk, rule.Handoff, rule.RequireMergeRequestURL}}
+	risk := rule.Risk
+	if p.Payload.Version == planV1 && risk != p.Payload.Risk {
+		return nil, "", denied("v1 confirmation level changed; prepare a new plan")
+	}
+	if p.Payload.Version == planV2 && p.inlineComment() != nil {
+		if !rule.Handoff {
+			return nil, "", denied("this edge does not permit a QA handoff")
+		}
+		c, err := auth.rule(p.Payload.ProjectID, "comment.add", "", "", "")
+		if err != nil {
+			return nil, "", err
+		}
+		if c.Risk != "medium" && c.Risk != "low" {
+			return nil, "", denied("invalid comment rule")
+		}
+		rules = append(rules, policyRule{"comment.add", "", "", "", c.Risk, c.Handoff, c.RequireMergeRequestURL})
+		if c.Risk == "medium" {
+			risk = "medium"
+		}
+	}
+	protected, err := p.protectedFields()
+	if err != nil {
+		return nil, "", err
+	}
+	if protected {
+		risk = "medium"
+	}
+	return rules, risk, nil
+}
+
+// A protected field is a write even if it resends its original value.
+func (p Plan) protectedFields() (bool, error) {
+	fields, _ := p.Payload.Input["fields"].(map[string]any)
+	protected := false
+	for _, field := range []string{"summary", "description"} {
+		if _, sent := fields[field]; !sent {
+			continue
+		}
+		protected = true
+		_, known := p.Payload.Expected[field]
+		if !known || (p.Payload.Version == planV1 && p.Payload.Risk != "medium") {
+			return false, denied("protected field needs a signed previous value; prepare a new v2 plan")
+		}
+	}
+	return protected, nil
+}
+
 func (s *Service) current(ctx context.Context, p Plan, auth access) error {
 	now := s.now()
 	if now.Before(p.Payload.Created) || !now.Before(p.Payload.Expires) || p.Payload.Expires.After(p.Payload.Created.Add(auth.ttl)) {
 		return stale("plan expired or has an invalid validity interval; prepare a new plan")
 	}
-	rule, err := s.ruleFor(ctx, p, auth)
+	rules, risk, err := s.resolve(ctx, p, auth)
 	if err != nil {
 		return err
 	}
-	if rule.Risk != p.Payload.Risk {
-		return denied("confirmation level changed; prepare a new plan")
+	if risk != p.Payload.Risk || (p.Payload.Version == planV2 && !slices.Equal(rules, p.Payload.Rules)) {
+		return denied("applicable policy changed; prepare a new plan")
 	}
 	return nil
 }
@@ -226,6 +300,9 @@ func (s *Service) Approve(ctx context.Context, ref string) (map[string]any, erro
 	}
 	if err := s.current(ctx, p, auth); err != nil {
 		return nil, err
+	}
+	if p.trustedLow() {
+		return map[string]any{"plan_ref": ref, "state": rec.State, "risk": "low", "approval_required": false}, nil
 	}
 	display, err := p.preview()
 	if err != nil {
@@ -287,6 +364,13 @@ func previous(rec store.ChangeRecord) (json.RawMessage, error) {
 	}
 }
 
+func verifyApproval(auth access, p Plan, token []byte) error {
+	if p.trustedLow() {
+		return nil
+	}
+	return auth.verify(p.Payload.Risk, p.message(), token)
+}
+
 func (s *Service) preflight(ctx context.Context, rec store.ChangeRecord, p Plan) (jira, error) {
 	auth, err := s.authority()
 	if err != nil {
@@ -295,7 +379,7 @@ func (s *Service) preflight(ctx context.Context, rec store.ChangeRecord, p Plan)
 	if err := s.current(ctx, p, auth); err != nil {
 		return nil, err
 	}
-	if err := auth.verify(p.Payload.Risk, p.message(), rec.Approval); err != nil {
+	if err := verifyApproval(auth, p, rec.Approval); err != nil {
 		return nil, err
 	}
 	client, principal, err := s.live(ctx, auth)
@@ -330,7 +414,7 @@ func (s *Service) preflight(ctx context.Context, rec store.ChangeRecord, p Plan)
 	if err := s.current(ctx, p, fresh); err != nil {
 		return nil, err
 	}
-	if err := fresh.verify(p.Payload.Risk, p.message(), rec.Approval); err != nil {
+	if err := verifyApproval(fresh, p, rec.Approval); err != nil {
 		return nil, err
 	}
 	return client, nil
@@ -339,7 +423,7 @@ func (s *Service) preflight(ctx context.Context, rec store.ChangeRecord, p Plan)
 func (s *Service) onClaimConflict(ctx context.Context, ref string, cause error) (json.RawMessage, error) {
 	// A competing apply may have completed while this caller read Jira.
 	latest, err := s.store.Change(ctx, ref, s.profile.Name)
-	if err == nil && latest.State != "approved" {
+	if err == nil && latest.State != "approved" && latest.State != "planned" {
 		return previous(latest)
 	}
 	return nil, cause
@@ -350,14 +434,31 @@ func (s *Service) Apply(ctx context.Context, ref string) (json.RawMessage, error
 	if err != nil {
 		return nil, err
 	}
-	if rec.State != "approved" {
+	if rec.State == "planned" && p.Payload.Version == planV1 {
+		if _, err := p.protectedFields(); err != nil {
+			return nil, err
+		}
+	}
+	if !(rec.State == "planned" && p.trustedLow() || rec.State == "approved" && !p.trustedLow()) {
 		return previous(rec)
 	}
 	client, err := s.preflight(ctx, rec, p)
 	if err != nil {
 		return s.onClaimConflict(ctx, ref, err)
 	}
-	if err := s.store.ReserveChange(ctx, rec); err != nil {
+	var baseline []byte
+	if p.inlineComment() != nil {
+		snapshot := scanComments(ctx, client, str(p.Payload.Expected, "issue_id"), nil, p.Payload.Principal, nil)
+		baseline, err = json.Marshal(snapshot.Baseline)
+		if err != nil {
+			return nil, err
+		}
+		client, err = s.preflight(ctx, rec, p)
+		if err != nil {
+			return s.onClaimConflict(ctx, ref, err)
+		}
+	}
+	if err := s.store.ReserveChange(ctx, rec, baseline); err != nil {
 		return s.onClaimConflict(ctx, ref, err)
 	}
 	// Always address the verified immutable Jira ID on the wire, including
@@ -389,6 +490,9 @@ func (s *Service) Apply(ctx context.Context, ref string) (json.RawMessage, error
 		}
 		return nil, sendErr
 	}
+	if p.inlineComment() != nil {
+		result["comment_id_provided"] = false
+	}
 	receipt, err := json.Marshal(map[string]any{"plan_ref": ref, "digest": p.Digest, "operation": p.Payload.Operation, "issue_id": issueID,
 		"state": "applied", "concurrency_guarantee": p.Payload.Concurrency, "result": result})
 	if err != nil {
@@ -405,6 +509,11 @@ func (s *Service) Reconcile(ctx context.Context, ref string) (map[string]any, er
 	if err != nil {
 		return nil, err
 	}
+	id := str(p.Payload.Expected, "issue_id")
+	evidence := map[string]any{"plan_ref": ref, "state": rec.State, "issue_id": id, "authorship_verified": false}
+	if rec.State == "applied" && json.Valid(rec.Receipt) {
+		evidence["receipt"] = json.RawMessage(rec.Receipt)
+	}
 	auth, err := s.authority()
 	if err != nil {
 		f := *domain.AsError(err)
@@ -415,72 +524,96 @@ func (s *Service) Reconcile(ctx context.Context, ref string) (map[string]any, er
 	}
 	client, principal, err := s.live(ctx, auth)
 	if err != nil {
+		if rec.State == "applied" && p.inlineComment() != nil {
+			evidence["status_read_error"] = domain.AsError(err).Code
+			evidence["comment_observation"] = "read_unavailable"
+			return evidence, nil
+		}
 		return nil, err
 	}
 	if principal != p.Payload.Principal {
 		return nil, denied("Jira principal changed")
 	}
-	id := str(p.Payload.Expected, "issue_id")
-	evidence := map[string]any{"plan_ref": ref, "state": rec.State, "issue_id": id, "authorship_verified": false}
+	comment := p.inlineComment()
 	if p.Payload.Operation == "comment.add" {
-		var page struct {
-			Comments []struct {
-				ID, Body   string
-				Visibility any
-			}
-			Total *int
-		}
-		if err := client.Read(ctx, "comments", id, url.Values{"maxResults": {"50"}}, nil, &page); err != nil {
-			return nil, err
-		}
-		ids := []string{}
-		for _, c := range page.Comments {
-			if c.ID != "" && c.Body == str(p.Payload.Input, "body") && sameVisibility(p.Payload.Input["visibility"], c.Visibility) {
-				ids = append(ids, c.ID)
-			}
-		}
-		evidence["matching_comment_ids"] = ids
-		evidence["inspected"] = len(page.Comments)
-		evidence["complete"] = page.Total != nil && *page.Total == len(page.Comments)
-		return evidence, nil
-	}
-	field := "description"
-	if p.Payload.Operation == "issue.transition" {
-		field = "status"
-	}
-	var issue struct {
-		ID     string
-		Fields map[string]json.RawMessage
-	}
-	if err := client.Read(ctx, "issue", id, url.Values{"fields": {field}}, nil, &issue); err != nil {
-		return nil, err
-	}
-	if issue.ID != id {
-		return nil, stale("read returned a different issue")
-	}
-	raw, ok := issue.Fields[field]
-	if !ok {
-		return nil, stale("requested field was absent")
-	}
-	if field == "status" {
-		var status struct{ ID string }
-		if json.Unmarshal(raw, &status) != nil || status.ID == "" {
-			return nil, stale("current status unavailable")
-		}
-		evidence["observed_status_id"] = status.ID
-		evidence["matches"] = status.ID == str(p.Payload.Expected, "to_status_id")
+		comment = p.Payload.Input
 	} else {
-		var value *string
-		if json.Unmarshal(raw, &value) != nil {
-			return nil, stale("current description unavailable")
+		fields, _ := p.Payload.Input["fields"].(map[string]any)
+		keys := slices.Sorted(maps.Keys(fields))
+		if p.Payload.Operation == "issue.transition" {
+			keys = []string{"status"}
 		}
-		fields, ok := p.Payload.Input["fields"].(map[string]any)
-		if !ok {
-			return nil, denied("stored description input is invalid")
+		var issue struct {
+			ID     string
+			Fields map[string]json.RawMessage
 		}
-		wanted, _ := canonical(fields["description"])
-		got, _ := canonical(value)
-		evidence["matches"] = bytes.Equal(got, wanted)
+		err := client.Read(ctx, "issue", id, url.Values{"fields": {strings.Join(keys, ",")}}, nil, &issue)
+		if err != nil || issue.ID != id {
+			evidence["status_read_error"] = "issue_identity_mismatch"
+			if err != nil {
+				evidence["status_read_error"] = domain.AsError(err).Code
+			}
+		} else if p.Payload.Operation == "issue.transition" {
+			var status struct{ ID string }
+			if json.Unmarshal(issue.Fields["status"], &status) != nil || status.ID == "" {
+				evidence["status_read_error"] = "missing_status"
+			} else {
+				evidence["matches"] = status.ID == str(p.Payload.Expected, "to_status_id")
+			}
+			evidence["observed_status_id"] = status.ID
+		} else {
+			matches := len(keys) > 0
+			results := map[string]string{}
+			for _, k := range keys {
+				raw, ok := issue.Fields[k]
+				var value any
+				switch {
+				case !ok:
+					results[k] = "absent"
+				case json.Unmarshal(raw, &value) == nil && value == fields[k]:
+					results[k] = "match"
+				default:
+					results[k] = "mismatch"
+				}
+				matches = matches && results[k] == "match"
+			}
+			evidence["fields"] = results
+			evidence["matches"] = matches
+		}
+	}
+	if comment != nil {
+		var baseline commentBaseline
+		hasBaseline := json.Unmarshal(rec.Baseline, &baseline) == nil && baseline.IDs != nil
+		excluded := map[string]bool{}
+		for _, id := range baseline.IDs {
+			excluded[id] = true
+		}
+		scan := scanComments(ctx, client, id, comment, principal, excluded)
+		evidence["matching_comment_ids"] = scan.Matches
+		evidence["inspected"] = len(scan.Baseline.IDs)
+		evidence["complete"] = scan.Baseline.Complete
+		if scan.Baseline.Reason != "" {
+			evidence["scan_reason"] = scan.Baseline.Reason
+		}
+		evidence["baseline_complete"] = hasBaseline && baseline.Complete
+		if baseline.Reason != "" {
+			evidence["baseline_reason"] = baseline.Reason
+		}
+		switch {
+		case !hasBaseline:
+			evidence["comment_observation"] = "no_baseline"
+		case !baseline.Complete:
+			evidence["comment_observation"] = "incomplete_baseline"
+		case !scan.Baseline.Complete:
+			evidence["comment_observation"] = "incomplete_read"
+		case len(scan.Matches) == 0:
+			evidence["comment_observation"] = "no_match"
+		case len(scan.Matches) > 1:
+			evidence["comment_observation"] = "multiple_matches"
+		default:
+			evidence["comment_observation"] = "first_observed"
+			evidence["first_observed_comment_id"] = scan.Matches[0]
+		}
 	}
 	return evidence, nil
 }
