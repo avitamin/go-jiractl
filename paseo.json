@@ -1,0 +1,7 @@
+{
+  "scripts": {
+    "build": { "command": "make build" },
+    "test": { "command": "make test" },
+    "check": { "command": "make check" }
+  }
+}
