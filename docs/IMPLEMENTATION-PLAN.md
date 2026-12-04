@@ -10,7 +10,7 @@
 
 Reference pin указан в `contracts/reference.lock.json`. Полный inventory и проверка целевого deployment остаются задачами T00.
 
-Именованные роли: routine_worker — Luna/low; documentation_writer — Terra/medium; implementer — Sol/medium; reviewer — Sol/high; researcher и fixture_writer — Luna/low. В `.codex/config.toml` общий `default_subagent_model = "gpt-5.6-terra"` и medium effort сохранены; override именованных ролей явный.
+Именованные роли: routine_worker — Luna/low; documentation_writer — Terra/medium; implementer — Sol/medium; reviewer — Sol/high; researcher и fixture_writer — Luna/low. В `.codex/config.toml` общий `default_subagent_model = "gpt-6.1-terra"` и medium effort сохранены; override именованных ролей явный.
 
 ## 1. Цель первого прохода
 
@@ -30,15 +30,15 @@ Guard hooks `.codex/hooks.json` и `scripts/jira_read_only_hook.py`, прове�
 
 | Роль | Модель / effort | Работа | Не поручать |
 |---|---|---|---|
-| Integrator, основной Codex | Sol / medium по умолчанию; high для contracts/security gates | Решения, contracts, декомпозиция, review расхождений, merge и release verdict | Рутинный обход всех endpoint files |
-| Routine worker | Luna / low | Детерминированные проверки, краткие логи, точные механические правки, явно разрешённый commit | Архитектура, product contracts, неявный commit |
-| Documentation writer | Terra / medium | README, guides, инструкции и проверенная документация | Продуктовый код и contracts |
-| Implementer | Sol / medium | Законченный slice с тестами и ограниченными file ownership | Самовольное изменение контракта/рекурсивный spawn |
-| Reviewer | Sol / high, read-only | Независимый correctness/security review, проверка evidence | Самостоятельное объявление релиза принятым |
-| Researcher | Luna / low, read-only | Инвентарь, поиск source symbols, конкретные факты | Догадки о DC API, security decisions |
-| Fixture writer | Luna / low | Синтетические fixtures и repetitive tests по frozen schema | Реализация auth/retry/write semantics |
+| Integrator, основной Codex | `gpt-6.2-sol` / medium по умолчанию; high для contracts/security gates | Решения, contracts, декомпозиция, review расхождений, merge и release verdict | Рутинный обход всех endpoint files |
+| Routine worker | `gpt-6-luna` / low | Детерминированные проверки, краткие логи, точные механические правки, явно разрешённый commit | Архитектура, product contracts, неявный commit |
+| Documentation writer | `gpt-6.1-terra` / medium | README, guides, инструкции и проверенная документация | Продуктовый код и contracts |
+| Implementer | `gpt-6.2-sol` / medium | Законченный slice с тестами и ограниченными file ownership | Самовольное изменение контракта/рекурсивный spawn |
+| Reviewer | `gpt-6.2-sol` / high, read-only | Независимый correctness/security review, проверка evidence | Самостоятельное объявление релиза принятым |
+| Researcher | `gpt-6-luna` / low, read-only | Инвентарь, поиск source symbols, конкретные факты | Догадки о DC API, security decisions |
+| Fixture writer | `gpt-6-luna` / low | Синтетические fixtures и repetitive tests по frozen schema | Реализация auth/retry/write semantics |
 
-Идентификаторы `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna` и current custom-agent format проверены в официальной документации [S5–S6]. Capability/availability проверить локально в T00. Не заменять модель молча, не снимать sandbox/approval policy ради прохождения теста.
+Идентификаторы моделей и уровни reasoning effort сверены 2026-12-04 с каталогом Codex и официальной документацией [S5]. Описание формата custom agents опирается на исходную сверку с официальной документацией [S6]. Capability/availability проверить локально в T00. Не заменять модель молча, не снимать sandbox/approval policy ради прохождения теста.
 
 **Лимит:** три активных субагента, без рекурсивных потомков. Обычно два implementers + один fixture/review worker, но reviewer запускается после появления содержательного slice, а не непрерывно. По умолчанию не Ultra: здесь нужен контролируемый task graph.
 
