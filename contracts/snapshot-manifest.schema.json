@@ -4,6 +4,10 @@
   "type": "object",
   "required": [
     "schema_version",
+    "cli_version",
+    "first_observed_at",
+    "last_observed_at",
+    "records_sha256",
     "snapshot_ref",
     "run_ref",
     "namespace",
@@ -19,6 +23,10 @@
     "errors"
   ],
   "properties": {
+    "cli_version": {"type":"string", "minLength":1},
+    "first_observed_at": {"type":["string","null"], "format":"date-time"},
+    "last_observed_at": {"type":["string","null"], "format":"date-time"},
+    "records_sha256": {"type":"string", "pattern":"^[0-9a-f]{64}$"},
     "schema_version": {
       "const": "jiractl.snapshot.v1"
     },
@@ -46,7 +54,8 @@
           "type": "string"
         },
         "principal": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^(key|name):.+$"
         }
       },
       "additionalProperties": true
@@ -69,9 +78,11 @@
         "input_sha256",
         "fields",
         "sections",
-        "membership_ref"
+        "membership_ref",
+        "membership_sha256"
       ],
       "properties": {
+        "membership_sha256": {"type":"string", "pattern":"^[0-9a-f]{64}$"},
         "input_ref": {
           "type": "string",
           "pattern": "^a_[0-9a-f]{32}$"

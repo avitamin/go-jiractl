@@ -1,0 +1,76 @@
+# Шаблон пробной сборки v0.2. Не копируйте в /etc без ручной подстановки
+# метаданных выбранной Jira и проверки владельцем через sudoedit.
+# Все placeholder-значения намеренно fail closed.
+version = 1
+plan_ttl_seconds = 900
+
+[approval]
+# Отдельный зашифрованный OpenSSH Ed25519 private key владельца, absolute path.
+private_key_path = "/REPLACE/WITH/OWNER/PRIVATE/KEY"
+# Одна строка из соответствующего .pub; placeholder намеренно невалиден.
+trusted_public_key = "ssh-ed25519 REPLACE_WITH_VALID_ED25519_PUBLIC_KEY owner@example.invalid"
+
+[[sites]]
+# Точный HTTPS base URL с context path; .invalid не совпадает с Jira.
+base_url = "https://jira.example.invalid/jira"
+# Имя переменной окружения, не PAT.
+pat_env = "JIRACTL_WRITE_PREVIEW_PAT"
+# Не задавайте ca_bundle, если достаточно системного trust store.
+# ca_bundle = "/etc/ssl/certs/company-ca.pem"
+
+[[sites.projects]]
+# Jira project ID, не display name и не key.
+id = "REPLACE_WITH_PROJECT_ID"
+
+[[sites.projects.rules]]
+operation = "comment.add"
+risk = "low"
+handoff = false
+
+[[sites.projects.rules]]
+operation = "issue.update"
+risk = "medium"
+
+# В начале работы разрешите переход из каждого подходящего исходного статуса.
+# Возьмите три ID для каждого ребра из metadata transitions соответствующей задачи.
+[[sites.projects.rules]]
+operation = "issue.transition"
+from_status_id = "REPLACE_WITH_REOPENED_STATUS_ID"
+transition_id = "REPLACE_WITH_START_FROM_REOPENED_TRANSITION_ID"
+to_status_id = "REPLACE_WITH_WORKING_STATUS_ID"
+risk = "medium"
+
+[[sites.projects.rules]]
+operation = "issue.transition"
+from_status_id = "REPLACE_WITH_OPEN_STATUS_ID"
+transition_id = "REPLACE_WITH_START_FROM_OPEN_TRANSITION_ID"
+to_status_id = "REPLACE_WITH_WORKING_STATUS_ID"
+risk = "medium"
+
+# Если «Открытый бэклог» в вашей Jira один статус, достаточно одного
+# соответствующего правила вместо отдельных правил для «Открыт» и «Бэклог».
+[[sites.projects.rules]]
+operation = "issue.transition"
+from_status_id = "REPLACE_WITH_BACKLOG_STATUS_ID"
+transition_id = "REPLACE_WITH_START_FROM_BACKLOG_TRANSITION_ID"
+to_status_id = "REPLACE_WITH_WORKING_STATUS_ID"
+risk = "medium"
+
+# После создания MR агент передаёт в подписываемом плане web_url из GitLab.
+[[sites.projects.rules]]
+operation = "issue.transition"
+from_status_id = "REPLACE_WITH_WORKING_STATUS_ID"
+transition_id = "REPLACE_WITH_CODE_REVIEW_TRANSITION_ID"
+to_status_id = "REPLACE_WITH_CODE_REVIEW_STATUS_ID"
+risk = "medium"
+require_merge_request_url = true
+
+# После проверки выкладки QA требует также comment.add этого проекта.
+# До установки проверьте все low-правила: v2 разрешает apply без TTY.
+[[sites.projects.rules]]
+operation = "issue.transition"
+from_status_id = "REPLACE_WITH_FROM_STATUS_ID"
+transition_id = "REPLACE_WITH_TRANSITION_ID"
+to_status_id = "REPLACE_WITH_TO_STATUS_ID"
+risk = "low"
+handoff = true

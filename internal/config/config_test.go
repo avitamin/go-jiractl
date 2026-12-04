@@ -8,6 +8,7 @@ import (
 
 	"github.com/avitamin/go-jiractl/internal/testenv"
 	"github.com/spf13/pflag"
+	"github.com/spf13/viper"
 )
 
 func writeConfig(t *testing.T, path, content string) {
@@ -17,6 +18,29 @@ func writeConfig(t *testing.T, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCABundleResolvesFromSelectedConfig(t *testing.T) {
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "profile", "config.toml")
+	writeConfig(t, configFile, "[profiles.default]\nbase_url='https://jira.example.invalid/jira'\ndeployment='server_dc'\nca_bundle='certs/ca.pem'\n")
+	v := New()
+	t.Chdir(dir)
+	if err := Load(v, filepath.Join("profile", "config.toml")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	p, err := Resolve(v, false)
+	if err != nil || p.CABundle != filepath.Join(dir, "profile", "certs", "ca.pem") {
+		t.Fatalf("CA from selected config: path=%q err=%v", p.CABundle, err)
+	}
+	envOnly := New()
+	envOnly.Set("profiles.default.base_url", "https://jira.example.invalid/jira")
+	envOnly.Set("profiles.default.deployment", "server_dc")
+	t.Setenv("JIRACTL_PROFILES_DEFAULT_CA_BUNDLE", "certs/ca.pem")
+	if _, err := Resolve(envOnly, false); err == nil {
+		t.Fatal("accepted a relative CA with no configuration file")
 	}
 }
 
@@ -174,5 +198,97 @@ func TestUserConfigDirFailure(t *testing.T) {
 	t.Setenv("HOME", "")
 	if err := Load(New(), ""); err == nil {
 		t.Fatal("expected directory discovery error")
+	}
+}
+
+func TestResolveProfileDefaultsAndOverrides(t *testing.T) {
+	v := New()
+	v.Set("profiles.default.base_url", " https://jira.example.test/context ")
+	v.Set("profiles.default.deployment", "server_dc")
+	v.Set("profiles.default.pat_env", "SYNTHETIC_PAT_ENV")
+	v.Set("profiles.default.read_concurrency", 8)
+	v.Set("profiles.default.artifact_quota_bytes", int64(2048))
+
+	got, err := Resolve(v, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Profile{
+		Name: "default", BaseURL: "https://jira.example.test/context",
+		Deployment: "server_dc", PATEnv: "SYNTHETIC_PAT_ENV",
+		ReadConcurrency: 8, MetadataTTLSeconds: 900,
+		ArtifactRetentionDays: 7, ArtifactQuotaBytes: 2048,
+	}
+	if got != want {
+		t.Fatalf("Resolve() = %#v, want %#v", got, want)
+	}
+}
+
+func TestResolveUsesNestedEnvironmentWithoutReadingPAT(t *testing.T) {
+	const canary = "SYNTHETIC_SECRET_CANARY"
+	v := New()
+	t.Setenv("JIRACTL_PROFILES_CORP_BASE_URL", "https://jira.example.test")
+	t.Setenv("JIRACTL_PROFILES_CORP_DEPLOYMENT", "server_dc")
+	t.Setenv("JIRACTL_PROFILES_CORP_PAT_ENV", "CORP_PAT")
+	t.Setenv("CORP_PAT", canary)
+	v.Set("profile", "corp")
+	got, err := Resolve(v, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PATEnv != "CORP_PAT" || got.BaseURL != "https://jira.example.test" {
+		t.Fatalf("unexpected profile: %#v", got)
+	}
+	for _, value := range v.AllSettings() {
+		if value == canary {
+			t.Fatal("Resolve stored PAT value")
+		}
+	}
+}
+
+func TestResolveValidation(t *testing.T) {
+	valid := func() *viper.Viper {
+		v := New()
+		v.Set("profiles.default.base_url", "https://jira.example.test")
+		v.Set("profiles.default.deployment", "server_dc")
+		v.Set("profiles.default.pat_env", "JIRA_PAT")
+		return v
+	}
+	for _, tc := range []struct {
+		name       string
+		change     func(*viper.Viper)
+		requirePAT bool
+	}{
+		{name: "nil registry", change: nil},
+		{name: "blank profile", change: func(v *viper.Viper) { v.Set("profile", " ") }},
+		{name: "unsafe profile", change: func(v *viper.Viper) { v.Set("profile", "../corp") }},
+		{name: "missing base URL", change: func(v *viper.Viper) { v.Set("profiles.default.base_url", "") }},
+		{name: "missing deployment", change: func(v *viper.Viper) { v.Set("profiles.default.deployment", "") }},
+		{name: "missing required PAT", requirePAT: true, change: func(v *viper.Viper) { v.Set("profiles.default.pat_env", "") }},
+		{name: "invalid PAT env name", change: func(v *viper.Viper) { v.Set("profiles.default.pat_env", "BAD-NAME") }},
+		{name: "zero concurrency", change: func(v *viper.Viper) { v.Set("profiles.default.read_concurrency", 0) }},
+		{name: "negative TTL", change: func(v *viper.Viper) { v.Set("profiles.default.metadata_ttl_seconds", -1) }},
+		{name: "zero retention", change: func(v *viper.Viper) { v.Set("profiles.default.artifact_retention_days", 0) }},
+		{name: "zero quota", change: func(v *viper.Viper) { v.Set("profiles.default.artifact_quota_bytes", 0) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var v *viper.Viper
+			if tc.name != "nil registry" {
+				v = valid()
+				tc.change(v)
+			}
+			if _, err := Resolve(v, tc.requirePAT); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+func TestResolveAllowsMissingPATWhenNotRequired(t *testing.T) {
+	v := New()
+	v.Set("profiles.default.base_url", "https://jira.example.test")
+	v.Set("profiles.default.deployment", "server_dc")
+	if _, err := Resolve(v, false); err != nil {
+		t.Fatal(err)
 	}
 }

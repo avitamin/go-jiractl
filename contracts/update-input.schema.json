@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "issue.update input v1",
+  "title": "issue.update input v2",
   "type": "object",
   "required": [
     "issue",
@@ -14,11 +14,20 @@
     },
     "fields": {
       "type": "object",
-      "minProperties": 1,
-      "propertyNames": {
-        "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        }
       },
-      "additionalProperties": {}
+      "additionalProperties": false,
+      "minProperties": 1
     }
   },
   "additionalProperties": false,

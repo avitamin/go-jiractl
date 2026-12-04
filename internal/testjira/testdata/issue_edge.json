@@ -1,0 +1,10 @@
+{
+  "id": "10001",
+  "key": "SYN-1",
+  "fields": {
+    "description": "Кириллица, Қазақша, emoji 🐱\nwiki *bold* and {{literal}}",
+    "customfield_10000": null,
+    "customfield_10001": {"nested": ["", 0, false, {"present": true}]},
+    "customfield_10002": 9007199254740993
+  }
+}

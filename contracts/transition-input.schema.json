@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "issue.transition input v2",
+  "type": "object",
+  "required": [
+    "issue",
+    "transition_id"
+  ],
+  "properties": {
+    "issue": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "transition_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "fields": {
+      "description": "Supply only fields required by the selected Jira transition screen.",
+      "type": "object",
+      "not": {
+        "required": [
+          "comment"
+        ]
+      }
+    },
+    "merge_request_url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[^/@?#\\s]+/([^/?#\\s]+/){2,}merge_requests/[1-9][0-9]*/?$",
+      "description": "GitLab MR web_url obtained by the agent for this issue. Required for a code-review edge, signed with the plan and never sent as a Jira field."
+    },
+    "handoff": {
+      "type": "object",
+      "required": [
+        "environment",
+        "version",
+        "deployment_url",
+        "comment"
+      ],
+      "properties": {
+        "environment": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "deployment_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "comment": {
+          "type": "object",
+          "properties": {
+            "body": {
+              "type": "string",
+              "minLength": 1
+            },
+            "format": {
+              "enum": [
+                "jira-wiki",
+                "plain"
+              ]
+            },
+            "visibility": {
+              "type": "object",
+              "required": [
+                "type",
+                "value"
+              ],
+              "properties": {
+                "type": {
+                  "enum": [
+                    "group",
+                    "role"
+                  ]
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "body",
+            "format"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "description": "Optional QA handoff carries one inline comment in the transition request."
+}

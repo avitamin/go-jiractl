@@ -126,6 +126,13 @@
           },
           "additionalProperties": true
         },
+        "source_pagination": {
+          "$ref": "#/$defs/pagination"
+        },
+        "hint": {
+          "type": "string",
+          "minLength": 1
+        },
         "warnings": {
           "type": "array",
           "items": {
@@ -183,6 +190,23 @@
         },
         "recovery": {
           "type": "object"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "$defs": {
+    "pagination": {
+      "type": "object",
+      "required": ["returned", "total", "next_cursor"],
+      "properties": {
+        "returned": {"type": "integer", "minimum": 0},
+        "total": {"type": ["integer", "null"], "minimum": 0},
+        "next_cursor": {
+          "anyOf": [
+            {"type": "null"},
+            {"type": "string", "pattern": "^c_[0-9a-f]{32}$"}
+          ]
         }
       },
       "additionalProperties": true

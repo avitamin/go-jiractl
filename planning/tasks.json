@@ -30,7 +30,7 @@
       "title": "Reference and deployment preflight",
       "owner_role": "integrator",
       "depends_on": [],
-      "status": "pending",
+      "status": "accepted",
       "allowed_paths": [
         "planning/reference-inventory.json",
         "planning/coverage.json",
@@ -52,7 +52,7 @@
       "depends_on": [
         "T00"
       ],
-      "status": "pending",
+      "status": "accepted",
       "allowed_paths": [
         "contracts/**",
         "docs/**",
@@ -79,7 +79,7 @@
       "depends_on": [
         "T01"
       ],
-      "status": "pending",
+      "status": "rework",
       "allowed_paths": [
         "internal/config/**",
         "internal/adapters/http/**",
@@ -102,7 +102,7 @@
       "depends_on": [
         "T01"
       ],
-      "status": "pending",
+      "status": "ready_for_review",
       "allowed_paths": [
         "internal/output/**",
         "internal/store/**",
@@ -124,7 +124,7 @@
       "depends_on": [
         "T01"
       ],
-      "status": "pending",
+      "status": "in_progress",
       "allowed_paths": [
         "internal/testjira/**",
         "tests/fixtures/**",
@@ -150,7 +150,7 @@
         "T03",
         "T04"
       ],
-      "status": "pending",
+      "status": "rework",
       "allowed_paths": [
         "internal/application/read.go",
         "internal/application/read_test.go",
@@ -177,7 +177,7 @@
       "depends_on": [
         "T05"
       ],
-      "status": "pending",
+      "status": "rework",
       "allowed_paths": [
         "internal/application/snapshot.go",
         "internal/application/snapshot_test.go",
@@ -202,7 +202,7 @@
       "depends_on": [
         "T06"
       ],
-      "status": "pending",
+      "status": "in_progress",
       "allowed_paths": [
         "skill/**",
         ".agents/skills/jira-context/**",
@@ -225,7 +225,7 @@
       "depends_on": [
         "T07"
       ],
-      "status": "pending",
+      "status": "blocked",
       "allowed_paths": [
         "docs/release-v0.1.md",
         "evidence/release-v0.1/**"
@@ -233,6 +233,8 @@
       "acceptance": [
         "Full tests rerun on integration head",
         "Clean install",
+        "Complete the required read-only CLI E2E matrix",
+        "Compare read workflows against the configured MCP baseline",
         "Target compatibility evidence or explicit offline-only verdict"
       ],
       "acceptance_owner": "integrator",
@@ -241,21 +243,21 @@
     {
       "id": "T09",
       "stage": "v0.2",
-      "title": "Write metadata discovery",
+      "title": "Edit, transition and visibility metadata for the first three writes",
       "owner_role": "implementer",
       "depends_on": [
-        "T08"
+        "T01"
       ],
-      "status": "pending",
+      "status": "ready_for_review",
       "allowed_paths": [
-        "internal/application/metadata/**",
-        "internal/adapters/jira_dc/metadata/**",
-        "internal/cli/metadata/**",
-        "tests/metadata/**"
+        "internal/adapters/http/client.go",
+        "internal/adapters/http/write*.go",
+        "internal/cli/changes*.go"
       ],
       "acceptance": [
-        "DC create edit transition metadata",
-        "Ambiguity and explicit null tests"
+        "Discover edit and transition metadata for one DC issue, including project and status IDs",
+        "Validate comment visibility, description nullability and required transition fields",
+        "Reject missing or ambiguous metadata"
       ],
       "acceptance_owner": "integrator",
       "requires_explicit_scope_extension": true
@@ -268,15 +270,18 @@
       "depends_on": [
         "T09"
       ],
-      "status": "pending",
+      "status": "ready_for_review",
       "allowed_paths": [
         "internal/application/change/**",
-        "internal/store/ledger/**",
-        "internal/cli/change/**",
-        "tests/change/**"
+        "internal/changeauth/**",
+        "internal/store/store.go",
+        "internal/store/change*.go",
+        "internal/cli/changes*.go"
       ],
       "acceptance": [
-        "Digest TTL profile principal checks",
+        "Bind approval to plan ref, digest, TTL, site, profile and principal",
+        "Enforce system policy, owner terminal approval and encrypted Ed25519 signing",
+        "Reserve exactly one dispatch and enough ledger space for its receipt",
         "Crash uncertainty and no blind retry",
         "Residual TOCTOU explicit"
       ],
@@ -286,21 +291,26 @@
     {
       "id": "T11",
       "stage": "v0.2",
-      "title": "Six guarded write handlers",
+      "title": "First guarded writes: comment, description and transition",
       "owner_role": "implementer",
       "depends_on": [
         "T10"
       ],
-      "status": "pending",
+      "status": "ready_for_review",
       "allowed_paths": [
-        "internal/adapters/jira_dc/write/**",
-        "tests/integration/write/**"
+        "internal/adapters/http/write*.go",
+        "internal/application/change/**",
+        "internal/cli/changes*.go",
+        "tests/e2e/write_preview_smoke.py",
+        "docs/jira-write-preview.md",
+        "evidence/write-preview.md"
       ],
       "acceptance": [
-        "Only approved supported write operations dispatch",
-        "Metadata payload parity",
-        "Server E2E: user executes manual write steps; agent waits for completion then verifies by reads",
-        "Retries fixes and cleanup are manual user actions; automated write tests use local synthetic mocks only"
+        "Only comment.add, description-only issue.update and issue.transition dispatch after plan-specific approval",
+        "Protected per-project risk policy, Ed25519 signature for medium risk, current transition edge and required fields verified before dispatch",
+        "Handoff evidence in the reviewed Jira comment: environment, version and deployment link; bind transition to that issue and exact comment",
+        "Allow start-of-work edges from configured initial statuses and require an agent-confirmed GitLab merge request URL in the signed plan for the code-review edge",
+        "Verify the first three writes on local synthetic mocks and provide the manual server acceptance instructions for T12"
       ],
       "acceptance_owner": "integrator",
       "requires_explicit_scope_extension": true
@@ -311,6 +321,7 @@
       "title": "Independent write acceptance",
       "owner_role": "integrator",
       "depends_on": [
+        "T08",
         "T11"
       ],
       "status": "pending",

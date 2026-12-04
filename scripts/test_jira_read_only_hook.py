@@ -248,6 +248,7 @@ class PolicyTest(unittest.TestCase):
 
     def test_shell_blocks(self):
         commands = [
+            "jiractl change approve p_synthetic",
             "jiractl change apply p_synthetic", "./build/jiractl issue delete DEMO-1",
             "jiractl future read", "jiractl --profile version change apply p_synthetic",
             "jiractl --profile=default change apply p_synthetic",
