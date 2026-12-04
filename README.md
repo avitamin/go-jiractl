@@ -34,6 +34,7 @@ python3 tests/e2e/write_preview_smoke.py build/v0.2/jiractl
 | [Evaluation](docs/EVALUATION.md) | План сравнения с обычным и настроенным MCP |
 | [SOURCES](docs/SOURCES.md) | Первичные источники и evidence gaps |
 | [Jira mock design](docs/JIRA-MOCK.md) | Принятая архитектура test-only Jira wire mock |
+| [Запуск Jira mock](docs/jira-mock-runbook.md) | Запуск через `make mock` и проверка CLI на синтетических данных |
 | [Jira mock acceptance matrix](docs/JIRA-MOCK-ACCEPTANCE.md) | JM-A dispositions и planned self-test/subprocess E2E |
 | [Deployment preflight](docs/deployment-profile.md) | Целевая версия и открытые вопросы проверки окружения |
 | [Codex bootstrap](prompts/BOOTSTRAP.md) | Исходное задание на read-only v0.1; не release verdict |

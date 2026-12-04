@@ -1,12 +1,12 @@
 # Test-only Jira mock
 
-**Status: Accepted design. Implementation and test evidence: not_run.**
+Архитектура принята. Для ручной проверки `make mock` собирает CLI и запускает локальный HTTPS-сервер. Порядок запуска и команды чтения приведены в [ранбуке Jira mock](jira-mock-runbook.md).
 
 ## JM-R01. Назначение и границы
 
 Это test-only Jira HTTP mock для `jiractl`: production HTTP adapter проверяется через настоящий loopback TCP/TLS listener, Jira wire JSON и реальный subprocess CLI. Мок не создаёт CLI envelope, artifacts, snapshots или checkpoints за приложение.
 
-Не входят Jira Cloud API v3, Agile/JSM/plugin endpoints, Jira writes, binary attachments, JQL execution engine, proxy реальной Jira, recording production traffic, standalone service, runtime dependency, второй `go.mod`, Admin API/UI/Docker/JVM и изменение публичного CLI. Runtime packages не импортируют planned `internal/testjira`; API мока typed и finite, не JSON/YAML DSL.
+Не входят Jira Cloud API v3, Agile/JSM/plugin endpoints, Jira writes, binary attachments, JQL execution engine, proxy реальной Jira, recording production traffic, отдельный развёртываемый сервис, runtime dependency, второй `go.mod`, Admin API/UI/Docker/JVM и изменение публичного CLI. Runtime packages не импортируют `internal/testjira`; API мока typed и finite, не JSON/YAML DSL.
 
 ## Repository bindings
 
@@ -15,9 +15,11 @@
 | Module / Go | `github.com/avitamin/go-jiractl` / `1.27.1` |
 | Entrypoint / executable | `cmd/jiractl` / `jiractl` |
 | Contract / registry | `docs/CLI-CONTRACT.md` / `contracts/commands.json` |
-| Planned production adapter | `internal/adapters/http` |
-| Planned reads / snapshots | `internal/application/read.go`, `internal/application/sections.go` / `internal/application/snapshot.go` |
-| Planned mock / E2E | `internal/testjira` / `tests/e2e` |
+| Production adapter | `internal/adapters/http` |
+| Reads / snapshots | `internal/application/read.go`, `internal/application/sections.go` / `internal/application/snapshot.go` |
+| HTTP-сервер mock | [Реализация сервера](../internal/testjira/server.go) |
+| Запуск из терминала | [Команда jira-mock](../cmd/jira-mock/main.go) |
+| Проверки через CLI | [Сквозные тесты](../tests/e2e/basic_test.go) |
 | Fixtures | normalized: `tests/fixtures`; wire: `internal/testjira/testdata` |
 | Isolation | `--config PATH`, `XDG_STATE_HOME`, profile `pat_env`, synthetic `SYNTHETIC_PAT`, `ca_bundle` |
 | Budgets | stdout `8192` (contract `1024..32768`); ordinary deadline `60s`; snapshot `300s` |
