@@ -1,6 +1,6 @@
 name = "routine_worker"
 description = "Детерминированные проверки, краткие логи, точные механические правки и разрешённые коммиты."
-model = "gpt-5.6-luna"
+model = "gpt-6-luna"
 model_reasoning_effort = "low"
 sandbox_mode = "workspace-write"
 developer_instructions = """

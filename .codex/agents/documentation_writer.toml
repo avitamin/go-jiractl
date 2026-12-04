@@ -1,6 +1,6 @@
 name = "documentation_writer"
 description = "README, guides, инструкции и актуализация документации по проверенным источникам."
-model = "gpt-5.6-terra"
+model = "gpt-6.1-terra"
 model_reasoning_effort = "medium"
 sandbox_mode = "workspace-write"
 developer_instructions = """
