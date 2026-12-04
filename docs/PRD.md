@@ -30,7 +30,7 @@
 |---|---|---|
 | v0.1 | PAT/config/TLS, doctor, capabilities, issue get, JQL search, описания/комментарии/links/attachment metadata, поля, snapshot capture/resume/read/diff, artifacts, Skill, eval |
 | | | Любые изменения Jira; загрузка бинарных вложений; обещание полной истории изменений |
-| v0.2 (локальная пробная сборка) | `comment.add`, замена `description` и `issue.transition` через `change plan → change approve REF → change apply REF`, обнаружение метаданных, журнал и разбор неопределённого результата | Создание и назначение задач, связи, удаление, перенос, массовые правки, откат и гарантия exactly-once |
+| v0.2 (локальная пробная сборка) | `comment.add`, изменение заголовка и описания, переход с комментарием QA, подпись medium, обнаружение метаданных, журнал и разбор неопределённого результата | Создание и назначение задач, связи, удаление, перенос, массовые правки, откат и гарантия exactly-once |
 | v0.3+ | Выбранные Agile, worklog, versions/components, watchers, attachments; Jira Service Management и plugin APIs при подтверждённой потребности/совместимости |
 | | | Автоматическая поддержка всех плагинов и всех Jira-версий |
 
@@ -56,7 +56,7 @@ Confluence, Jira Cloud, OAuth, MCP-server runtime, web UI, vector DB, LLM summar
 
 **FR-08 — Reference coverage.** Пин upstream; статический inventory + проверка runtime регистрации; явные gaps; тест на каждую поддержанную семантику. Upstream update — отдельный change request с diff, не автоматическое изменение scope.
 
-**FR-09 — Запись (proposed v0.2).** Нормативный публичный интерфейс — [раздел 7 CLI contract](CLI-CONTRACT.md#7-контролируемая-запись-v02). Первый срез ограничен `comment.add` (низкий риск; личное terminal-подтверждение), `issue.update` только поля `description` и `issue.transition` (средний риск; владелец разблокирует ключ фразой и подписывает конкретный план). Каждая операция проходит `change plan → change approve REF → change apply REF`; SHA-256 служит только проверкой целостности плана, а не approval. Никаких generic `api METHOD URL`, произвольных shell hooks и скрытой записи в read-командах. Учесть, что POST `/search` семантически read-only: запрещать не HTTP-метод, а неподдержанную операцию.
+**FR-09 — Запись (proposed v0.2).** Нормативный публичный интерфейс — [раздел 7 CLI contract](CLI-CONTRACT.md#7-контролируемая-запись-v02). Версия плана v1 была ограничена `comment.add` (низкий риск; личное terminal-подтверждение), `issue.update` только поля `description` и `issue.transition` (средний риск; владелец разблокирует ключ фразой и подписывает конкретный план). В v2 доверенный low допускает apply без терминала, запись summary или description требует подписи medium, а QA использует один запрос перехода с комментарием. В v1 каждая операция проходит `change plan → change approve REF → change apply REF`; SHA-256 служит только проверкой целостности плана, а не approval. Никаких generic `api METHOD URL`, произвольных shell hooks и скрытой записи в read-командах. Учесть, что POST `/search` семантически read-only: запрещать не HTTP-метод, а неподдержанную операцию.
 
 **FR-10 — Удобство агента.** Маленький Skill; `describe` только одной команды; понятные recovery hints; единые exit codes. Ввод в терминале требуется только владельцу для личного подтверждения. Обнаруживаемость ошибок важнее экономии нескольких токенов в названии поля.
 
@@ -87,7 +87,7 @@ Confluence, Jira Cloud, OAuth, MCP-server runtime, web UI, vector DB, LLM summar
 | Correctness | 100% обязательных фактов fixtures доступны; ни один усечённый источник не помечен complete |
 | Recovery | Инъекции network/disk/process ошибок дают проверяемый результат и безопасный resume |
 | Secret handling | 0 утечек test secrets в stdout/stderr/artifacts/tracebacks; проверяется canary suite |
-| Writes v0.2 (proposed) | 0 blind retries после неопределённого результата; stale plan, отсутствующее локальное approve и нарушение policy отвергаются; SHA-256 не считается approval |
+| Writes v0.2 (proposed) | 0 blind retries после неопределённого результата; stale plan, отсутствующее обязательное локальное approve и нарушение policy отвергаются; SHA-256 не считается approval |
 | Live acceptance | Проверен конкретный deployment/build Jira; точные capabilities и ограничения записаны |
 
 Токены считать не только в stdout, но и в инструкциях, tool schemas, help/describe, вызовах, recovery и handoff. Большой snapshot, целиком прочитанный агентом, всё равно занимает контекст: перенос на диск сам по себе не делает семантический анализ бесплатным.

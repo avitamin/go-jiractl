@@ -100,11 +100,20 @@ def assert_inner_guards() -> dict:
 class JiraState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self.summary = "initial synthetic summary"
         self.description = "initial synthetic description"
         self.status_id = "12"
-        self.comments: dict[str, str] = {}
+        self.comments: dict[str, dict] = {
+            "499": {
+                "id": "499",
+                "body": "unrelated comment present before the handoff",
+                "author": {"key": "synthetic-owner"},
+            }
+        }
         self.next_comment = 500
         self.requests: list[dict] = []
+        self.transition_payloads: list[dict] = []
+        self.delay_next_transition_response = False
         self.writes = {"comment": 0, "update": 0, "transition": 0}
 
 
@@ -155,6 +164,7 @@ class JiraHandler(http.server.BaseHTTPRequestHandler):
 
     def issue(self) -> dict:
         with self.state.lock:
+            summary = self.state.summary
             description = self.state.description
             status_id = self.state.status_id
         status_names = {
@@ -172,6 +182,7 @@ class JiraHandler(http.server.BaseHTTPRequestHandler):
             "fields": {
                 "project": {"id": "200"},
                 "status": {"id": status_id, "name": status_names[status_id]},
+                "summary": summary,
                 "description": description,
             },
         }
@@ -191,6 +202,12 @@ class JiraHandler(http.server.BaseHTTPRequestHandler):
                 200,
                 {
                     "fields": {
+                        "summary": {
+                            "name": "Summary",
+                            "required": True,
+                            "schema": {"type": "string"},
+                            "operations": ["set"],
+                        },
                         "description": {
                             "name": "Description",
                             "required": False,
@@ -226,15 +243,19 @@ class JiraHandler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/rest/api/2/issue/APP-1/comment/"):
             comment_id = path.rsplit("/", 1)[1]
             with self.state.lock:
-                text = self.state.comments.get(comment_id)
-            if text is None:
+                comment = self.state.comments.get(comment_id)
+            if comment is None:
                 self.send_json(404, {})
             else:
-                self.send_json(200, {"id": comment_id, "body": text})
-        elif path == "/rest/api/2/issue/10001/comment":
+                self.send_json(200, comment)
+        elif path in ("/rest/api/2/issue/APP-1/comment", "/rest/api/2/issue/10001/comment"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            start_at = int(query.get("startAt", ["0"])[0])
+            max_results = int(query.get("maxResults", ["50"])[0])
             with self.state.lock:
-                comments = [{"id": key, "body": value} for key, value in sorted(self.state.comments.items())]
-            self.send_json(200, {"comments": comments, "total": len(comments)})
+                all_comments = [value for _, value in sorted(self.state.comments.items())]
+            comments = all_comments[start_at : start_at + max_results]
+            self.send_json(200, {"startAt": start_at, "comments": comments, "total": len(all_comments)})
         else:
             self.send_json(404, {})
 
@@ -249,7 +270,12 @@ class JiraHandler(http.server.BaseHTTPRequestHandler):
             with self.state.lock:
                 comment_id = str(self.state.next_comment)
                 self.state.next_comment += 1
-                self.state.comments[comment_id] = payload["body"]
+                self.state.comments[comment_id] = {
+                    "id": comment_id,
+                    "body": payload["body"],
+                    "author": {"key": "synthetic-owner"},
+                    **({"visibility": payload["visibility"]} if "visibility" in payload else {}),
+                }
                 self.state.writes["comment"] += 1
             self.send_json(201, {"id": comment_id})
         elif path == "/rest/api/2/issue/10001/transitions":
@@ -262,13 +288,49 @@ class JiraHandler(http.server.BaseHTTPRequestHandler):
                 target_status_id = {("10", "31"): "20", (WORKING_STATUS_ID, "51"): "50"}.get(
                     (status_id, transition_id)
                 )
-            if target_status_id is None or payload != {"transition": {"id": transition_id}}:
+            expected_payload = {"transition": {"id": transition_id}}
+            inline_comment = None
+            update = payload.get("update")
+            if update is not None:
+                comments = update.get("comment") if isinstance(update, dict) else None
+                if not isinstance(comments, list) or len(comments) != 1 or set(comments[0]) != {"add"}:
+                    self.send_json(400, {})
+                    return
+                inline_comment = comments[0]["add"]
+                expected_payload["update"] = {"comment": [{"add": inline_comment}]}
+            if "fields" in payload:
+                expected_payload["fields"] = payload["fields"]
+            if (
+                target_status_id is None
+                or payload != expected_payload
+                or (status_id, transition_id) == ("10", "31")
+                and inline_comment != {"body": HANDOFF_BODY}
+            ):
                 self.send_json(400, {})
                 return
             with self.state.lock:
+                self.state.transition_payloads.append(payload)
                 self.state.status_id = target_status_id
+                if inline_comment is not None:
+                    comment_id = str(self.state.next_comment)
+                    self.state.next_comment += 1
+                    self.state.comments[comment_id] = {
+                        "id": comment_id,
+                        "body": inline_comment["body"],
+                        "author": {"key": "synthetic-owner"},
+                        **({"visibility": inline_comment["visibility"]} if "visibility" in inline_comment else {}),
+                    }
                 self.state.writes["transition"] += 1
-            self.send_empty(204)
+                delay_response = self.state.delay_next_transition_response
+                self.state.delay_next_transition_response = False
+            if delay_response:
+                time.sleep(2)
+            try:
+                self.send_empty(204)
+            except OSError:
+                # The caller deadline deliberately expires after Jira applies
+                # the synthetic transition but before it observes the 204.
+                return
         else:
             self.send_json(404, {})
 
@@ -279,11 +341,19 @@ class JiraHandler(http.server.BaseHTTPRequestHandler):
             return
         path = urllib.parse.urlsplit(self.path).path
         payload = json.loads(body)
-        if path != "/rest/api/2/issue/10001" or set(payload) != {"fields"} or set(payload["fields"]) != {"description"}:
+        if (
+            path != "/rest/api/2/issue/10001"
+            or set(payload) != {"fields"}
+            or not payload["fields"]
+            or not set(payload["fields"]).issubset({"summary", "description"})
+        ):
             self.send_json(400, {})
             return
         with self.state.lock:
-            self.state.description = payload["fields"]["description"]
+            if "summary" in payload["fields"]:
+                self.state.summary = payload["fields"]["summary"]
+            if "description" in payload["fields"]:
+                self.state.description = payload["fields"]["description"]
             self.state.writes["update"] += 1
         self.send_empty(204)
 
@@ -402,7 +472,15 @@ def pty_command(command: list[str], env: dict[str, str], responses: list[tuple[b
 
 def cli(binary: pathlib.Path, config: pathlib.Path, env: dict[str, str], args: list[str], expected: int = 0) -> dict:
     command = [str(binary), "--config", str(config), "--profile", "smoke", "--format", "json", *args]
-    completed = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
+    completed = subprocess.run(
+        command,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        check=False,
+    )
     try:
         response = json.loads(completed.stdout)
     except json.JSONDecodeError as error:
@@ -415,17 +493,14 @@ def cli(binary: pathlib.Path, config: pathlib.Path, env: dict[str, str], args: l
     return response
 
 
-def approve(
+def approve_medium(
     binary: pathlib.Path,
     config: pathlib.Path,
     env: dict[str, str],
     plan_ref: str,
-    medium: bool,
     expected_preview: bytes | None = None,
-) -> None:
-    responses = [(b"Type yes to approve: ", b"yes")]
-    if medium:
-        responses.append((b"Key passphrase: ", PASSPHRASE))
+) -> bytes:
+    responses = [(b"Type yes to approve: ", b"yes"), (b"Key passphrase: ", PASSPHRASE)]
     preview = pty_command(
         [str(binary), "--config", str(config), "--profile", "smoke", "--format", "json", "change", "approve", plan_ref],
         env,
@@ -433,9 +508,12 @@ def approve(
     )
     if expected_preview is not None and expected_preview not in preview:
         raise RuntimeError("approval preview omitted required evidence")
+    if preview.count(b"Type yes to approve: ") != 1 or preview.count(b"Key passphrase: ") != 1:
+        raise RuntimeError("medium approval did not use exactly one confirmation and one signature")
     shown = cli(binary, config, env, ["change", "show", plan_ref])
     if shown["data"]["state"] != "approved":
         raise RuntimeError("approved plan did not persist approved state")
+    return preview
 
 
 def plan(binary: pathlib.Path, config: pathlib.Path, env: dict[str, str], operation: str, input_path: pathlib.Path) -> str:
@@ -538,7 +616,7 @@ def run_inner(binary: pathlib.Path, evidence_dir: pathlib.Path) -> int:
         'from_status_id = "10"\n'
         'transition_id = "31"\n'
         'to_status_id = "20"\n'
-        'risk = "medium"\n'
+        'risk = "low"\n'
         "handoff = true\n",
         encoding="utf-8",
     )
@@ -555,8 +633,15 @@ def run_inner(binary: pathlib.Path, evidence_dir: pathlib.Path) -> int:
     try:
         edit = cli(binary, config, env, ["metadata", "edit", "APP-1"])["data"]
         description = edit["metadata"]["fields"]["description"]
-        if edit["issue_id"] != "10001" or description["name"] != "Description" or "allowedValues" in description:
+        summary_field = edit["metadata"]["fields"]["summary"]
+        if (
+            edit["issue_id"] != "10001"
+            or description["name"] != "Description"
+            or summary_field["name"] != "Summary"
+            or "allowedValues" in description
+        ):
             raise RuntimeError("edit discovery lost target identity or field metadata")
+        summary["metadata_discovery"] = True
 
         start_plan_refs = {}
         for start_status_id in START_STATUS_IDS:
@@ -577,7 +662,7 @@ def run_inner(binary: pathlib.Path, evidence_dir: pathlib.Path) -> int:
                 {"issue": "APP-1", "transition_id": start_edge["id"]},
             )
             start_ref = plan(binary, config, env, "issue.transition", start_input)
-            approve(binary, config, env, start_ref, medium=True)
+            approve_medium(binary, config, env, start_ref)
             cli(binary, config, env, ["change", "apply", start_ref])
             start_reconcile = cli(binary, config, env, ["change", "reconcile", start_ref])["data"]
             if start_reconcile.get("observed_status_id") != WORKING_STATUS_ID:
@@ -629,10 +714,23 @@ def run_inner(binary: pathlib.Path, evidence_dir: pathlib.Path) -> int:
         )
         review_ref = plan(binary, config, env, "issue.transition", review_input)
         expected_review_preview = f'GitLab merge request reported by agent: "{MERGE_REQUEST_URL}"'.encode("utf-8")
-        approve(binary, config, env, review_ref, medium=True, expected_preview=expected_review_preview)
+        approve_medium(binary, config, env, review_ref, expected_preview=expected_review_preview)
         cli(binary, config, env, ["change", "apply", review_ref])
         if cli(binary, config, env, ["change", "reconcile", review_ref])["data"].get("observed_status_id") != "50":
             raise RuntimeError("review transition did not change the observed status to Code Review")
+
+        # A trusted low plan must be directly applicable by a non-interactive
+        # process. cli() always attaches /dev/null to stdin, so an accidental
+        # prompt fails instead of being satisfied by the smoke runner.
+        comment_input = save_input(work, "comment.json", {"issue": "APP-1", "body": HANDOFF_BODY, "format": "plain"})
+        comment_ref = plan(binary, config, env, "comment.add", comment_input)
+        comment_receipt = cli(binary, config, env, ["change", "apply", comment_ref])["data"]
+        if cli(binary, config, env, ["change", "apply", comment_ref])["data"] != comment_receipt:
+            raise RuntimeError("comment receipt changed on replay")
+        comment_id = comment_receipt["result"]["comment_id"]
+        comment_reconcile = cli(binary, config, env, ["change", "reconcile", comment_ref])["data"]
+        if comment_reconcile["matching_comment_ids"] != [comment_id] or not comment_reconcile["complete"]:
+            raise RuntimeError("comment reconciliation did not find the exact complete comment")
 
         with state.lock:
             state.status_id = "10"
@@ -640,20 +738,6 @@ def run_inner(binary: pathlib.Path, evidence_dir: pathlib.Path) -> int:
         edge = workflow["metadata"]["transitions"][0]
         if (workflow["project_id"], workflow["from_status_id"], edge["id"], edge["to"]["id"]) != ("200", "10", "31", "20"):
             raise RuntimeError("transition discovery returned the wrong policy edge")
-        summary["metadata_discovery"] = True
-        comment_input = save_input(work, "comment.json", {"issue": "APP-1", "body": HANDOFF_BODY, "format": "plain"})
-        comment_ref = plan(binary, config, env, "comment.add", comment_input)
-        approve(binary, config, env, comment_ref, medium=False)
-        comment_receipt = cli(binary, config, env, ["change", "apply", comment_ref])["data"]
-        comment_id = comment_receipt["result"]["comment_id"]
-        before_repeat = dict(state.writes)
-        repeated_comment = cli(binary, config, env, ["change", "apply", comment_ref])["data"]
-        if repeated_comment != comment_receipt or state.writes != before_repeat:
-            raise RuntimeError("applied comment was resubmitted")
-        comment_reconcile = cli(binary, config, env, ["change", "reconcile", comment_ref])["data"]
-        if comment_reconcile["matching_comment_ids"] != [comment_id] or not comment_reconcile["complete"]:
-            raise RuntimeError("comment reconciliation did not find the exact complete comment")
-
         transition_input = save_input(
             work,
             "transition.json",
@@ -661,37 +745,138 @@ def run_inner(binary: pathlib.Path, evidence_dir: pathlib.Path) -> int:
                 "issue": "APP-1",
                 "transition_id": edge["id"],
                 "handoff": {
-                    "comment_plan_ref": comment_ref,
-                    "comment_id": comment_id,
                     "environment": "isolated-smoke",
                     "version": "0.2.synthetic",
                     "deployment_url": "https://deploy.example.invalid/synthetic/42",
+                    "comment": {"body": HANDOFF_BODY, "format": "plain"},
                 },
             },
         )
         transition_ref = plan(binary, config, env, "issue.transition", transition_input)
-        approve(binary, config, env, transition_ref, medium=True)
+        expected_handoff_payload = {
+            "transition": {"id": "31"},
+            "update": {"comment": [{"add": {"body": HANDOFF_BODY}}]},
+        }
+        with state.lock:
+            writes_before_handoff = dict(state.writes)
+            requests_before_handoff = len(state.requests)
         transition_receipt = cli(binary, config, env, ["change", "apply", transition_ref])["data"]
-        before_repeat = dict(state.writes)
-        if cli(binary, config, env, ["change", "apply", transition_ref])["data"] != transition_receipt or state.writes != before_repeat:
-            raise RuntimeError("applied transition was resubmitted")
-        transition_reconcile = cli(binary, config, env, ["change", "reconcile", transition_ref])["data"]
-        if transition_reconcile.get("matches") is not True or transition_reconcile.get("observed_status_id") != "20":
-            raise RuntimeError("transition reconciliation did not observe target status")
+        if transition_receipt.get("result") != {"issue_id": "10001", "status_code": 204, "comment_id_provided": False}:
+            raise RuntimeError("successful compound transition omitted its immutable receipt")
+        with state.lock:
+            successful_handoff_writes = [
+                request for request in state.requests[requests_before_handoff:] if request["method"] != "GET"
+            ]
+            if state.writes != {
+                "comment": writes_before_handoff["comment"],
+                "update": writes_before_handoff["update"],
+                "transition": writes_before_handoff["transition"] + 1,
+            }:
+                raise RuntimeError("successful inline QA handoff performed more than the transition write")
+            if state.transition_payloads[writes_before_handoff["transition"]:] != [expected_handoff_payload]:
+                raise RuntimeError(f"successful compound transition wire JSON changed: {state.transition_payloads!r}")
+        if (
+            len(successful_handoff_writes) != 1
+            or successful_handoff_writes[0]["path"] != "/rest/api/2/issue/10001/transitions"
+        ):
+            raise RuntimeError("successful inline QA handoff did not use exactly one writing HTTP request")
+        if cli(binary, config, env, ["change", "apply", transition_ref])["data"] != transition_receipt:
+            raise RuntimeError("transition receipt changed on replay")
+        successful_reconcile = cli(binary, config, env, ["change", "reconcile", transition_ref])["data"]
+        if (
+            successful_reconcile.get("state") != "applied"
+            or successful_reconcile.get("observed_status_id") != "20"
+            or successful_reconcile.get("matching_comment_ids") != ["501"]
+            or successful_reconcile.get("first_observed_comment_id") != "501"
+            or successful_reconcile.get("receipt") != transition_receipt
+        ):
+            raise RuntimeError("successful compound transition did not preserve receipt and read evidence")
+
+        # Reset only the synthetic fixture state and create a separate plan for
+        # the ambiguous-response path. The first applied plan remains durable.
+        with state.lock:
+            state.status_id = "10"
+        timeout_ref = plan(binary, config, env, "issue.transition", transition_input)
+        with state.lock:
+            writes_before_timeout = dict(state.writes)
+            requests_before_timeout = len(state.requests)
+            state.delay_next_transition_response = True
+        lost_response = cli(
+            binary,
+            config,
+            env,
+            ["--deadline-seconds", "1", "change", "apply", timeout_ref],
+            expected=10,
+        )
+        if lost_response.get("error", {}).get("code") != "WRITE_OUTCOME_UNKNOWN":
+            raise RuntimeError("lost compound response did not return WRITE_OUTCOME_UNKNOWN")
+        with state.lock:
+            timeout_writes = [request for request in state.requests[requests_before_timeout:] if request["method"] != "GET"]
+            if state.writes != {
+                "comment": writes_before_timeout["comment"],
+                "update": writes_before_timeout["update"],
+                "transition": writes_before_timeout["transition"] + 1,
+            }:
+                raise RuntimeError("timed-out inline QA handoff performed more than the transition write")
+            if state.transition_payloads[writes_before_timeout["transition"]:] != [expected_handoff_payload]:
+                raise RuntimeError(f"timed-out compound transition wire JSON changed: {state.transition_payloads!r}")
+        if len(timeout_writes) != 1 or timeout_writes[0]["path"] != "/rest/api/2/issue/10001/transitions":
+            raise RuntimeError(f"timed-out inline QA handoff did not use exactly one writing HTTP request: {timeout_writes!r}")
+
+        # Every cli() call is a fresh process. Applying the durable plan again
+        # therefore exercises restart recovery and must preserve the unknown outcome
+        # without a second POST.
+        with state.lock:
+            before_restart_apply = dict(state.writes)
+            requests_before_restart_apply = len(state.requests)
+        recovered = cli(binary, config, env, ["change", "apply", timeout_ref], expected=10)
+        with state.lock:
+            if (
+                recovered.get("error", {}).get("code") != "WRITE_OUTCOME_UNKNOWN"
+                or state.writes != before_restart_apply
+                or len(state.requests) != requests_before_restart_apply
+            ):
+                raise RuntimeError("restarted apply resubmitted the QA handoff")
+        transition_reconcile = cli(binary, config, env, ["change", "reconcile", timeout_ref])["data"]
+        if (
+            transition_reconcile.get("state") != "outcome_unknown"
+            or transition_reconcile.get("observed_status_id") != "20"
+            or transition_reconcile.get("matching_comment_ids") != ["502"]
+            or transition_reconcile.get("first_observed_comment_id") != "502"
+            or "receipt" in transition_reconcile
+        ):
+            raise RuntimeError("restart reconciliation did not report the observed status and new matching ID")
+
+        update_input = save_input(work, "update.json", {"issue": "APP-1", "fields": {"summary": "accepted synthetic summary"}})
+        update_ref = plan(binary, config, env, "issue.update", update_input)
+        approval_preview = approve_medium(
+            binary,
+            config,
+            env,
+            update_ref,
+            expected_preview=b"initial synthetic summary",
+        )
+        if b"accepted synthetic summary" not in approval_preview:
+            raise RuntimeError("protected summary approval omitted the new value")
+        update_receipt = cli(binary, config, env, ["change", "apply", update_ref])["data"]
+        if not update_receipt:
+            raise RuntimeError("protected update did not return a receipt")
+        if cli(binary, config, env, ["change", "reconcile", update_ref])["data"].get("matches") is not True:
+            raise RuntimeError("protected summary reconciliation did not observe the exact value")
 
         update_input = save_input(work, "update.json", {"issue": "APP-1", "fields": {"description": "accepted synthetic description"}})
-        update_ref = plan(binary, config, env, "issue.update", update_input)
-        approve(binary, config, env, update_ref, medium=True)
-        update_receipt = cli(binary, config, env, ["change", "apply", update_ref])["data"]
+        description_ref = plan(binary, config, env, "issue.update", update_input)
+        approve_medium(binary, config, env, description_ref)
+        description_receipt = cli(binary, config, env, ["change", "apply", description_ref])["data"]
         before_repeat = dict(state.writes)
-        if cli(binary, config, env, ["change", "apply", update_ref])["data"] != update_receipt or state.writes != before_repeat:
+        if cli(binary, config, env, ["change", "apply", description_ref])["data"] != description_receipt or state.writes != before_repeat:
             raise RuntimeError("applied description was resubmitted")
-        if cli(binary, config, env, ["change", "reconcile", update_ref])["data"].get("matches") is not True:
+        if cli(binary, config, env, ["change", "reconcile", description_ref])["data"].get("matches") is not True:
             raise RuntimeError("description reconciliation did not observe exact value")
 
         stale_input = save_input(work, "stale-update.json", {"issue": "APP-1", "fields": {"description": "must not overwrite"}})
         stale_ref = plan(binary, config, env, "issue.update", stale_input)
-        approve(binary, config, env, stale_ref, medium=True)
+        approve_medium(binary, config, env, stale_ref)
         with state.lock:
             state.description = "third-party concurrent text"
             puts_before = state.writes["update"]
@@ -703,7 +888,7 @@ def run_inner(binary: pathlib.Path, evidence_dir: pathlib.Path) -> int:
             raise RuntimeError("stale description did not return PRECONDITION_FAILED")
 
         with state.lock:
-            expected_writes = {"comment": 1, "transition": 5, "update": 1}
+            expected_writes = {"comment": 1, "transition": 6, "update": 2}
             if state.writes != expected_writes:
                 raise RuntimeError(f"unexpected write counts: {state.writes}")
             methods = [request["method"] for request in state.requests]
@@ -722,10 +907,28 @@ def run_inner(binary: pathlib.Path, evidence_dir: pathlib.Path) -> int:
                 "merge_request_sent_to_jira": False,
                 "observed_status_id": "50",
             },
-            "comment": {"plan_ref": comment_ref, "comment_id": comment_id, "repeat_sent": False, "reconciled": True},
-            "transition": {"plan_ref": transition_ref, "repeat_sent": False, "reconciled": True},
-            "description": {"plan_ref": update_ref, "repeat_sent": False, "reconciled": True},
-            "stale_description": {"plan_ref": stale_ref, "exit_code": 7, "put_sent": False, "third_party_preserved": True},
+            "description": {"plan_ref": description_ref, "repeat_sent": False, "reconciled": True},
+            "stale_description": {"plan_ref": stale_ref, "exit_code": 7, "put_sent": False},
+            "trusted_low_without_tty": {"plan_ref": comment_ref, "comment_id": comment_id, "reconciled": True},
+            "inline_qa_handoff": {
+                "plan_ref": transition_ref,
+                "writing_http_requests": 1,
+                "wire_json_exact": True,
+                "initial_apply_exit_code": 0,
+                "receipt_saved": True,
+                "matching_comment_ids": ["501"],
+                "observed_status_id": "20",
+            },
+            "inline_qa_lost_response": {
+                "plan_ref": timeout_ref,
+                "writing_http_requests": 1,
+                "wire_json_exact": True,
+                "initial_apply_exit_code": 10,
+                "matching_comment_ids": ["502"],
+                "observed_status_id": "20",
+            },
+            "protected_summary": {"plan_ref": update_ref, "owner_signatures": 1, "reconciled": True},
+            "restart_recovery": {"plan_ref": timeout_ref, "repeat_sent": False, "reconciled": True},
         }
         summary["status"] = "passed"
         write_result(evidence_dir, summary)

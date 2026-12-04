@@ -40,6 +40,8 @@ type wireRequest struct {
 type jiraFlowServer struct {
 	mu                  sync.Mutex
 	requests            []wireRequest
+	summary             string
+	requireSummary      bool
 	description         any
 	principal           string
 	statusID            string
@@ -48,6 +50,7 @@ type jiraFlowServer struct {
 	writes              map[string]int
 	dropCommentResponse bool
 	dropUpdateResponse  bool
+	rejectTransition    bool
 	changeConnection    func()
 	gateApplyIssueReads bool
 	applyIssueReads     int
@@ -56,7 +59,7 @@ type jiraFlowServer struct {
 
 func newJiraFlowServer() *jiraFlowServer {
 	return &jiraFlowServer{
-		description: "old description", principal: "automation-owner", statusID: "10", comments: map[string]string{}, nextComment: 500,
+		summary: "old summary", description: "old description", principal: "automation-owner", statusID: "10", comments: map[string]string{}, nextComment: 500,
 		writes: map[string]int{}, applyIssueGate: make(chan struct{}),
 	}
 }
@@ -80,7 +83,7 @@ func (s *jiraFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"key": principal})
 	case r.Method == http.MethodGet && (r.URL.Path == "/rest/api/2/issue/APP-1" || r.URL.Path == "/rest/api/2/issue/10001"):
 		s.mu.Lock()
-		description, statusID := s.description, s.statusID
+		summary, description, statusID := s.summary, s.description, s.statusID
 		gate := s.gateApplyIssueReads
 		if gate {
 			s.applyIssueReads++
@@ -95,15 +98,22 @@ func (s *jiraFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"id": "10001", "key": "APP-1", "fields": map[string]any{
 			"project": map[string]any{"id": "200"}, "status": map[string]any{"id": statusID, "name": statusName(statusID)},
-			"description": description,
+			"description": description, "summary": summary,
 		}})
 	case r.Method == http.MethodGet && r.URL.Path == "/rest/api/2/issue/APP-1/editmeta":
-		writeJSON(w, map[string]any{"fields": map[string]any{"description": map[string]any{
+		writeJSON(w, map[string]any{"fields": map[string]any{"summary": map[string]any{"required": true, "schema": map[string]any{"type": "string"}, "operations": []string{"set"}}, "description": map[string]any{
 			"required": false, "schema": map[string]any{"type": "string"}, "operations": []string{"set"},
 		}}})
 	case r.Method == http.MethodGet && r.URL.Path == "/rest/api/2/issue/APP-1/transitions":
+		s.mu.Lock()
+		requiresSummary := s.requireSummary
+		s.mu.Unlock()
+		fields := map[string]any{}
+		if requiresSummary {
+			fields["summary"] = map[string]any{"required": true, "operations": []string{"set"}, "schema": map[string]any{"type": "string"}}
+		}
 		writeJSON(w, map[string]any{"transitions": []any{map[string]any{
-			"id": "31", "name": "Deploy", "to": map[string]any{"id": "20", "name": "Deployed"}, "fields": map[string]any{},
+			"id": "31", "name": "Deploy", "to": map[string]any{"id": "20", "name": "Deployed"}, "fields": fields,
 		}}})
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/rest/api/2/issue/APP-1/comment/"):
 		id := strings.TrimPrefix(r.URL.Path, "/rest/api/2/issue/APP-1/comment/")
@@ -124,10 +134,10 @@ func (s *jiraFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		comments := make([]map[string]any, 0, len(s.comments))
 		for id, text := range s.comments {
-			comments = append(comments, map[string]any{"id": id, "body": text})
+			comments = append(comments, map[string]any{"id": id, "body": text, "author": map[string]any{"key": s.principal}})
 		}
 		s.mu.Unlock()
-		writeJSON(w, map[string]any{"comments": comments, "total": len(comments)})
+		writeJSON(w, map[string]any{"comments": comments, "total": len(comments), "startAt": 0})
 	case r.Method == http.MethodPost && r.URL.Path == "/rest/api/2/issue/10001/comment":
 		var payload struct {
 			Body string `json:"body"`
@@ -169,6 +179,12 @@ func (s *jiraFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPost && r.URL.Path == "/rest/api/2/issue/10001/transitions":
 		s.mu.Lock()
+		if s.rejectTransition {
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]any{"errorMessages": []string{"synthetic transition validation failure"}})
+			return
+		}
 		s.statusID = "20"
 		s.writes["transition"]++
 		s.mu.Unlock()
@@ -292,8 +308,48 @@ func (r *flowRig) planApprove(op, input string) Plan {
 	if err != nil {
 		r.t.Fatalf("approve %s: %v", op, err)
 	}
-	if approved["state"] != "approved" || approved["plan_ref"] != p.Ref {
+	wantState := "approved"
+	if p.trustedLow() {
+		wantState = "planned"
+	}
+	if approved["state"] != wantState || approved["plan_ref"] != p.Ref {
 		r.t.Fatalf("unexpected approval: %#v", approved)
+	}
+	return p
+}
+
+// Install an immutable v1 row as a previous binary would, then use the current service.
+func (r *flowRig) legacyPlan(op, input string) Plan {
+	r.t.Helper()
+	ctx := context.Background()
+	var in map[string]any
+	if err := json.Unmarshal([]byte(input), &in); err != nil {
+		r.t.Fatal(err)
+	}
+	auth, _ := r.service.authority()
+	client, principal, err := r.service.live(ctx, auth)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	state, err := client.Observe(ctx, op, in)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	p := Plan{Ref: fmt.Sprintf("p_%032x", len(r.requestsSince(0))), Payload: Payload{Version: planV1, Operation: op, Risk: r.risk, ProjectID: "200", BaseURL: r.server.URL, Principal: principal, Profile: "flow", Created: r.now, Expires: r.now.Add(r.ttl), Input: in, Expected: state, Concurrency: "best_effort"}}
+	p.Digest, err = p.hash()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	raw, _ := canonical(p)
+	if err = r.store.SaveChange(ctx, p.Ref, "flow", raw); err != nil {
+		r.t.Fatal(err)
+	}
+	return p
+}
+func (r *flowRig) legacyApproved(op, input string) Plan {
+	p := r.legacyPlan(op, input)
+	if _, err := r.service.Approve(context.Background(), p.Ref); err != nil {
+		r.t.Fatal(err)
 	}
 	return p
 }
@@ -345,6 +401,7 @@ func TestApprovalInterruptionKeepsPlanUnapproved(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newFlowRig(t)
+			r.risk = "medium"
 			if tc.name == "plan expiry" {
 				r.ttl = 40 * time.Millisecond
 			}
@@ -385,12 +442,12 @@ func TestApprovalInterruptionKeepsPlanUnapproved(t *testing.T) {
 func TestRuntimeChangeFlow(t *testing.T) {
 	t.Run("comment receipt feeds exact handoff transition", func(t *testing.T) {
 		r := newFlowRig(t)
-		comment := r.planApprove("comment.add", `{"issue":"APP-1","body":`+mustJSON(handoffBody)+`,"format":"jira-wiki"}`)
+		comment := r.legacyApproved("comment.add", `{"issue":"APP-1","body":`+mustJSON(handoffBody)+`,"format":"jira-wiki"}`)
 		commentReceipt := r.apply(comment)
 		result := commentReceipt["result"].(map[string]any)
 		commentID := result["comment_id"].(string)
 		transitionInput := fmt.Sprintf(`{"issue":"APP-1","transition_id":"31","handoff":{"comment_plan_ref":%q,"comment_id":%q,"environment":"staging","version":"1.2.3","deployment_url":"https://deploy.example/releases/123"}}`, comment.Ref, commentID)
-		transition := r.planApprove("issue.transition", transitionInput)
+		transition := r.legacyApproved("issue.transition", transitionInput)
 		r.apply(transition)
 
 		if r.writeCount("comment") != 1 || r.writeCount("transition") != 1 {
@@ -452,6 +509,7 @@ func TestRuntimeChangeFlow(t *testing.T) {
 		})
 		t.Run("expired", func(t *testing.T) {
 			r := newFlowRig(t)
+			r.risk = "medium"
 			p, err := r.service.Plan(context.Background(), "comment.add", []byte(`{"issue":"APP-1","body":"x","format":"plain"}`))
 			if err != nil {
 				t.Fatal(err)
@@ -499,11 +557,11 @@ func TestRuntimeChangeFlow(t *testing.T) {
 		})
 		t.Run("changed complete handoff text", func(t *testing.T) {
 			r := newFlowRig(t)
-			comment := r.planApprove("comment.add", `{"issue":"APP-1","body":`+mustJSON(handoffBody)+`,"format":"plain"}`)
+			comment := r.legacyApproved("comment.add", `{"issue":"APP-1","body":`+mustJSON(handoffBody)+`,"format":"plain"}`)
 			receipt := r.apply(comment)
 			id := receipt["result"].(map[string]any)["comment_id"].(string)
 			input := fmt.Sprintf(`{"issue":"APP-1","transition_id":"31","handoff":{"comment_plan_ref":%q,"comment_id":%q,"environment":"staging","version":"1.2.3","deployment_url":"https://deploy.example/releases/123"}}`, comment.Ref, id)
-			p := r.planApprove("issue.transition", input)
+			p := r.legacyApproved("issue.transition", input)
 			r.upstream.mu.Lock()
 			r.upstream.comments[id] = handoffBody + "\nlate edit"
 			r.upstream.mu.Unlock()
@@ -552,11 +610,11 @@ func TestRuntimeChangeFlow(t *testing.T) {
 		})
 		t.Run("connection during verification", func(t *testing.T) {
 			r := newFlowRig(t)
-			comment := r.planApprove("comment.add", `{"issue":"APP-1","body":`+mustJSON(handoffBody)+`,"format":"plain"}`)
+			comment := r.legacyApproved("comment.add", `{"issue":"APP-1","body":`+mustJSON(handoffBody)+`,"format":"plain"}`)
 			receipt := r.apply(comment)
 			id := receipt["result"].(map[string]any)["comment_id"].(string)
 			input := fmt.Sprintf(`{"issue":"APP-1","transition_id":"31","handoff":{"comment_plan_ref":%q,"comment_id":%q,"environment":"staging","version":"1.2.3","deployment_url":"https://deploy.example/releases/123"}}`, comment.Ref, id)
-			p := r.planApprove("issue.transition", input)
+			p := r.legacyApproved("issue.transition", input)
 			r.upstream.mu.Lock()
 			r.upstream.changeConnection = func() { r.connection = sha256.Sum256([]byte("changed trusted endpoint")) }
 			r.upstream.mu.Unlock()

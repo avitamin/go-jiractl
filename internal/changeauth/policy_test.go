@@ -406,3 +406,37 @@ func assertDenied(t *testing.T, err error) {
 		t.Fatalf("expected POLICY_DENIED exit 12, got %T: %v", err, err)
 	}
 }
+
+func TestComputedMediumWithLowRules(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	phrase := []byte("synthetic owner")
+	source := strings.ReplaceAll(completePolicy(t, public), `risk = "medium"`, `risk = "low"`)
+	files := fakeLoader{files: map[string][]byte{policyPath: []byte(source)}, system: testCAPEM(t)}
+	policy, err := load(policyPath, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.openTerminal = func(context.Context) (approvalTerminal, error) {
+		return &fakeTerminal{answer: "yes", passphrase: phrase}, nil
+	}
+	policy.readPrivateKey = func(string) ([]byte, error) { return encryptedPrivateKey(t, private, phrase), nil }
+	token, err := policy.Approve(context.Background(), "medium", []byte("whole plan"), []byte("old and new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = policy.Verify("medium", []byte("whole plan"), token); err != nil {
+		t.Fatal(err)
+	}
+	files.files[policyPath] = []byte("version = 1\n" + source[strings.Index(source, "[[sites]]"):])
+	policy, err = load(policyPath, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.openTerminal = func(context.Context) (approvalTerminal, error) {
+		t.Fatal("missing key must be diagnosed before opening terminal")
+		return nil, nil
+	}
+	_, err = policy.Approve(context.Background(), "medium", nil, nil)
+	assertDenied(t, err)
+	assertDenied(t, policy.Verify("medium", []byte("whole plan"), token))
+}

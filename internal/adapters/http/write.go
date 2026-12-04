@@ -69,6 +69,7 @@ type issueObservation struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
 		} `json:"status"`
+		Summary     json.RawMessage `json:"summary"`
 		Description json.RawMessage `json:"description"`
 	} `json:"fields"`
 }
@@ -155,17 +156,23 @@ func (c *Client) ChangeMetadata(ctx context.Context, kind, issue string, out any
 
 // Observe reads and validates the target state required for a guarded change.
 func (c *Client) Observe(ctx context.Context, op string, input map[string]any) (map[string]any, error) {
+	var desiredFields map[string]any
+	var transitionFields map[string]any
 	switch op {
 	case "comment.add":
 		if err := validateCommentInput(input); err != nil {
 			return nil, err
 		}
 	case "issue.update":
-		if _, err := updateDescription(input); err != nil {
+		var err error
+		desiredFields, err = updateFields(input)
+		if err != nil {
 			return nil, err
 		}
 	case "issue.transition":
-		if _, _, _, err := transitionInput(input); err != nil {
+		var err error
+		_, transitionFields, _, err = transitionInput(input)
+		if err != nil {
 			return nil, err
 		}
 	default:
@@ -176,14 +183,19 @@ func (c *Client) Observe(ctx context.Context, op string, input map[string]any) (
 		return nil, err
 	}
 	var current issueObservation
-	fields := "project"
+	requestedFields := []string{"project"}
 	switch op {
 	case "issue.update":
-		fields += ",description"
+		for _, field := range protectedFieldNames(desiredFields) {
+			requestedFields = append(requestedFields, field)
+		}
 	case "issue.transition":
-		fields += ",status"
+		requestedFields = append(requestedFields, "status")
+		for _, field := range protectedFieldNames(transitionFields) {
+			requestedFields = append(requestedFields, field)
+		}
 	}
-	query := url.Values{"fields": {fields}}
+	query := url.Values{"fields": {strings.Join(requestedFields, ",")}}
 	if err := c.Read(ctx, "issue", issue, query, nil, &current); err != nil {
 		return nil, err
 	}
@@ -203,31 +215,27 @@ func (c *Client) Observe(ctx context.Context, op string, input map[string]any) (
 		observed["comment_body"] = input["body"]
 		observed["comment_visibility"] = visibility
 	case "issue.update":
-		desiredDescription, _ := updateDescription(input)
 		var metadata editMetadata
 		if err := c.ChangeMetadata(ctx, "edit", issue, &metadata); err != nil {
 			return nil, err
 		}
-		field, ok := metadata.Fields["description"]
-		if !ok || !hasOperation(field.Operations, "set") || field.Schema.Type != "string" || desiredDescription == nil && field.Required {
-			return nil, domain.Failure("PRECONDITION_FAILED", "description is not editable with the set operation", 7)
-		}
-		if current.Fields.Description == nil {
-			return nil, domain.Failure("TRANSPORT_FAILED", "Jira omitted the requested description", 8)
-		}
-		var description any
-		if err := json.Unmarshal(current.Fields.Description, &description); err != nil {
-			return nil, domain.Failure("TRANSPORT_FAILED", "Jira returned an invalid description", 8)
-		}
-		if description != nil {
-			if _, ok := description.(string); !ok {
-				return nil, domain.Failure("TRANSPORT_FAILED", "Jira returned an unsupported description representation", 8)
+		for name, desired := range desiredFields {
+			field, ok := metadata.Fields[name]
+			if !ok || !hasOperation(field.Operations, "set") || field.Schema.Type != "string" || desired == nil && field.Required {
+				return nil, domain.Failure("PRECONDITION_FAILED", name+" is not editable with the set operation", 7)
 			}
+			value, err := observedProtectedField(current, name)
+			if err != nil {
+				return nil, err
+			}
+			observed[name] = value
 		}
-		observed["description"] = description
 	case "issue.transition":
 		transitionID, fields, handoff, err := transitionInput(input)
 		if err != nil {
+			return nil, err
+		}
+		if err := validateHandoffLines(handoff); err != nil {
 			return nil, err
 		}
 		var metadata transitionMetadata
@@ -253,15 +261,30 @@ func (c *Client) Observe(ctx context.Context, op string, input map[string]any) (
 		if current.Fields.Status.ID == "" || current.Fields.Status.Name == "" || selected == nil || selected.To.ID == "" || selected.To.Name == "" || selected.Name == "" || selected.Fields == nil {
 			return nil, domain.Failure("PRECONDITION_FAILED", "transition is unavailable or incomplete", 7)
 		}
-		if err := validateTransitionFields(fields, selected.Fields); err != nil {
+		if err := validateTransitionFieldsForHandoff(fields, selected.Fields, handoff != nil && handoff.inline); err != nil {
 			return nil, err
+		}
+		for _, name := range protectedFieldNames(fields) {
+			value, err := observedProtectedField(current, name)
+			if err != nil {
+				return nil, err
+			}
+			observed[name] = value
 		}
 		observed["from_status_id"] = current.Fields.Status.ID
 		observed["from_status_name"] = current.Fields.Status.Name
 		observed["to_status_id"] = selected.To.ID
 		observed["to_status_name"] = selected.To.Name
 		observed["transition_name"] = selected.Name
-		if handoff != nil {
+		if handoff != nil && handoff.inline {
+			if err := c.validateRequestedVisibility(ctx, current.Fields.Project.ID, handoff.visibility); err != nil {
+				return nil, err
+			}
+			_, listed := selected.Fields["comment"]
+			observed["comment_add_listed_on_screen"] = listed
+			observed["comment_body"] = handoff.body
+			observed["comment_visibility"] = handoff.visibility
+		} else if handoff != nil {
 			comment, err := c.readComment(ctx, issue, handoff.commentID)
 			if err != nil {
 				return nil, err
@@ -369,21 +392,27 @@ func (c *Client) SendChange(ctx context.Context, op, issueID string, input map[s
 			payload.(map[string]any)["visibility"] = visibility
 		}
 	case "issue.update":
-		description, err := updateDescription(input)
+		fields, err := updateFields(input)
 		if err != nil {
 			return nil, err
 		}
 		method, successStatus = stdhttp.MethodPut, stdhttp.StatusNoContent
-		payload = map[string]any{"fields": map[string]any{"description": description}}
+		payload = map[string]any{"fields": fields}
 	case "issue.transition":
-		transitionID, fields, _, err := transitionInput(input)
+		transitionID, fields, handoff, err := transitionInput(input)
 		if err != nil {
+			return nil, err
+		}
+		if err := validateHandoffLines(handoff); err != nil {
 			return nil, err
 		}
 		method, endpoint, successStatus = stdhttp.MethodPost, endpoint+"/transitions", stdhttp.StatusNoContent
 		payload = map[string]any{"transition": map[string]any{"id": transitionID}}
 		if len(fields) > 0 {
 			payload.(map[string]any)["fields"] = fields
+		}
+		if handoff != nil && handoff.inline {
+			payload.(map[string]any)["update"] = inlineCommentUpdate(handoff)
 		}
 	default:
 		return nil, domain.Failure("UNSUPPORTED_CAPABILITY", "write operation is not allowlisted", 6)
@@ -428,7 +457,7 @@ func (c *Client) SendChange(ctx context.Context, op, issueID string, input map[s
 		return map[string]any{"issue_id": issueID, "comment_id": result.ID}, nil
 	}
 	drainAndClose(response.Body)
-	return map[string]any{"issue_id": issueID}, nil
+	return map[string]any{"issue_id": issueID, "status_code": successStatus}, nil
 }
 
 func writeOutcomeUnknown() *domain.Error {
@@ -503,27 +532,79 @@ func validateVisibility(visibility map[string]any) error {
 	return nil
 }
 
-func updateDescription(input map[string]any) (any, error) {
+func updateFields(input map[string]any) (map[string]any, error) {
 	if err := allowKeys(input, "issue", "fields"); err != nil {
 		return nil, err
 	}
 	fields, ok := input["fields"].(map[string]any)
-	if !ok || len(fields) != 1 {
-		return nil, domain.Failure("INVALID_ARGUMENT", "update must contain only description", 2)
+	if !ok || len(fields) == 0 || len(fields) > 2 {
+		return nil, domain.Failure("INVALID_ARGUMENT", "update fields are invalid", 2)
 	}
-	description, present := fields["description"]
-	if !present {
-		return nil, domain.Failure("INVALID_ARGUMENT", "description is required", 2)
-	}
-	if description != nil {
-		if _, ok := description.(string); !ok {
-			return nil, domain.Failure("INVALID_ARGUMENT", "description must be a string or null", 2)
+	for name, value := range fields {
+		switch name {
+		case "summary":
+			text, ok := value.(string)
+			if !ok || strings.TrimSpace(text) == "" {
+				return nil, domain.Failure("INVALID_ARGUMENT", "summary must be a non-empty string", 2)
+			}
+		case "description":
+			if value != nil {
+				if _, ok := value.(string); !ok {
+					return nil, domain.Failure("INVALID_ARGUMENT", "description must be a string or null", 2)
+				}
+			}
+		default:
+			return nil, domain.Failure("INVALID_ARGUMENT", "update contains an unsupported field", 2)
 		}
 	}
-	return description, nil
+	return fields, nil
 }
 
-type handoffInput struct{ commentID, environment, version, deploymentURL string }
+func protectedFieldNames(fields map[string]any) []string {
+	names := make([]string, 0, 2)
+	for _, name := range []string{"summary", "description"} {
+		if _, ok := fields[name]; ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func observedProtectedField(current issueObservation, name string) (any, error) {
+	var raw json.RawMessage
+	switch name {
+	case "summary":
+		raw = current.Fields.Summary
+	case "description":
+		raw = current.Fields.Description
+	default:
+		return nil, domain.Failure("INVALID_ARGUMENT", "protected field is unsupported", 2)
+	}
+	if raw == nil {
+		return nil, domain.Failure("TRANSPORT_FAILED", "Jira omitted the requested "+name, 8)
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, domain.Failure("TRANSPORT_FAILED", "Jira returned an invalid "+name, 8)
+	}
+	if name == "summary" {
+		if text, ok := value.(string); !ok || strings.TrimSpace(text) == "" {
+			return nil, domain.Failure("TRANSPORT_FAILED", "Jira returned an unsupported summary representation", 8)
+		}
+	} else if value != nil {
+		if _, ok := value.(string); !ok {
+			return nil, domain.Failure("TRANSPORT_FAILED", "Jira returned an unsupported description representation", 8)
+		}
+	}
+	return value, nil
+}
+
+type handoffInput struct {
+	commentID, environment, version, deploymentURL string
+	body, format                                   string
+	visibility                                     map[string]any
+	inline                                         bool
+}
 
 var mergeRequestProjectPath = regexp.MustCompile(`^(/[a-zA-Z0-9_.-]+){2,}$`)
 var mergeRequestIID = regexp.MustCompile(`^[1-9][0-9]*$`)
@@ -565,26 +646,71 @@ func transitionInput(input map[string]any) (string, map[string]any, *handoffInpu
 	var handoff *handoffInput
 	if raw, ok := input["handoff"]; ok {
 		values, ok := raw.(map[string]any)
-		if !ok || allowKeys(values, "comment_id", "comment_plan_ref", "environment", "version", "deployment_url") != nil {
+		if !ok || allowKeys(values, "comment_id", "comment_plan_ref", "environment", "version", "deployment_url", "comment") != nil {
 			return "", nil, nil, domain.Failure("INVALID_ARGUMENT", "handoff evidence is invalid", 2)
 		}
 		read := func(key string) (string, bool) { value, ok := values[key].(string); return value, ok && value != "" }
-		commentID, a := read("comment_id")
-		commentPlanRef, c := read("comment_plan_ref")
-		environment, b := read("environment")
-		version, d := read("version")
-		deploymentURL, e := read("deployment_url")
+		environment, environmentOK := read("environment")
+		version, versionOK := read("version")
+		deploymentURL, deploymentOK := read("deployment_url")
 		parsed, parseErr := url.Parse(deploymentURL)
-		if !a || !b || !c || !d || !e || !safeIdentifier(commentID) || !safeIdentifier(commentPlanRef) || parseErr != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
+		if !environmentOK || !versionOK || !deploymentOK || parseErr != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
 			return "", nil, nil, domain.Failure("INVALID_ARGUMENT", "handoff evidence is invalid", 2)
 		}
-		handoff = &handoffInput{commentID, environment, version, deploymentURL}
+		if rawComment, inline := values["comment"]; inline {
+			if _, oldID := values["comment_id"]; oldID {
+				return "", nil, nil, domain.Failure("INVALID_ARGUMENT", "inline and published handoff comments cannot be mixed", 2)
+			}
+			if _, oldRef := values["comment_plan_ref"]; oldRef {
+				return "", nil, nil, domain.Failure("INVALID_ARGUMENT", "inline and published handoff comments cannot be mixed", 2)
+			}
+			comment, ok := rawComment.(map[string]any)
+			if !ok || allowKeys(comment, "body", "format", "visibility") != nil {
+				return "", nil, nil, domain.Failure("INVALID_ARGUMENT", "inline handoff comment is invalid", 2)
+			}
+			body, bodyOK := comment["body"].(string)
+			format, formatOK := comment["format"].(string)
+			if !bodyOK || !formatOK {
+				return "", nil, nil, domain.Failure("INVALID_ARGUMENT", "inline handoff comment is invalid", 2)
+			}
+			var visibility map[string]any
+			if rawVisibility, present := comment["visibility"]; present {
+				visibility, ok = rawVisibility.(map[string]any)
+				if !ok {
+					return "", nil, nil, domain.Failure("INVALID_ARGUMENT", "inline handoff comment visibility is invalid", 2)
+				}
+			}
+			if err := validateInlineHandoffComment(body, format, visibility); err != nil {
+				return "", nil, nil, err
+			}
+			handoff = &handoffInput{environment: environment, version: version, deploymentURL: deploymentURL, body: body, format: format, visibility: visibility, inline: true}
+		} else {
+			commentID, idOK := read("comment_id")
+			commentPlanRef, refOK := read("comment_plan_ref")
+			if !idOK || !refOK || !safeIdentifier(commentID) || !safeIdentifier(commentPlanRef) {
+				return "", nil, nil, domain.Failure("INVALID_ARGUMENT", "handoff evidence is invalid", 2)
+			}
+			handoff = &handoffInput{commentID: commentID, environment: environment, version: version, deploymentURL: deploymentURL}
+		}
 	}
 	return transitionID, fields, handoff, nil
 }
 
 func validateTransitionFields(values map[string]any, metadata map[string]fieldMetadata) error {
+	return validateTransitionFieldsForHandoff(values, metadata, false)
+}
+
+func validateTransitionFieldsForHandoff(values map[string]any, metadata map[string]fieldMetadata, inlineComment bool) error {
+	if _, supplied := values["comment"]; supplied && inlineComment {
+		return domain.Failure("PRECONDITION_FAILED", "transition comment must be supplied only through handoff", 7)
+	}
 	for id, meta := range metadata {
+		if id == "comment" && inlineComment {
+			if !hasOperation(meta.Operations, "add") {
+				return domain.Failure("PRECONDITION_FAILED", "transition comment does not permit the add operation", 7)
+			}
+			continue
+		}
 		value, supplied := values[id]
 		if meta.Required && !supplied {
 			return domain.Failure("PRECONDITION_FAILED", "a required transition field is missing", 7)

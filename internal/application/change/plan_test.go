@@ -35,7 +35,7 @@ func TestPlanRejectsAmbiguousJSONAndPreservesText(t *testing.T) {
 		`{"issue":"A","fields":{"description":"\uD834"}}`,
 		`{"issue":"A","fields":{"description":"\uDD1E"}}`,
 		`{"issue":"A","fields":{"description":null}} {}`,
-		`{"issue":"A","fields":{"summary":"hidden extra change","description":null}}`,
+		`{"issue":"A","fields":{"assignee":"hidden extra change","description":null}}`,
 		`{"issue":"A","fields":{"description":42}}`,
 	} {
 		if _, err := ParseInput("issue.update", []byte(bad)); err == nil {
@@ -101,5 +101,52 @@ func TestTransitionReviewShowsExactEdgeFieldsAndPublishedComment(t *testing.T) {
 		if !bytes.Contains(preview, []byte(want)) {
 			t.Errorf("missing %q in preview", want)
 		}
+	}
+}
+
+func TestV2InputBoundaries(t *testing.T) {
+	for _, valid := range []string{`{"issue":"A","fields":{"summary":"same"}}`, `{"issue":"A","fields":{"summary":"same","description":null}}`} {
+		if _, err := ParseInput("issue.update", []byte(valid)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bad := range []string{`{"issue":"A","fields":{}}`, `{"issue":"A","fields":{"summary":""}}`, `{"issue":"A","fields":{"summary":null}}`} {
+		if _, err := ParseInput("issue.update", []byte(bad)); err == nil {
+			t.Fatal(bad)
+		}
+	}
+	qa, err := ParseInput("issue.transition", []byte(qaInput()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	qa["handoff"].(map[string]any)["comment_id"] = "11"
+	raw, _ := json.Marshal(qa)
+	if _, err = ParseInput("issue.transition", raw); err == nil {
+		t.Fatal("accepted mixed v1/v2 handoff")
+	}
+	delete(qa["handoff"].(map[string]any), "comment_id")
+	qa["update"] = map[string]any{}
+	raw, _ = json.Marshal(qa)
+	if _, err = ParseInput("issue.transition", raw); err == nil {
+		t.Fatal("accepted raw update")
+	}
+}
+
+func TestProtectedTransitionSignatureBindsPreviousValue(t *testing.T) {
+	p := Plan{Ref: "example", Payload: Payload{Version: planV2, Operation: "issue.transition", Risk: "medium", Input: map[string]any{"fields": map[string]any{"summary": "unchanged", "description": nil}}, Expected: map[string]any{"summary": "unchanged", "description": "previous"}}}
+	raw, err := p.preview()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"- summary:\n- \"unchanged\"", "+ summary:\n+ \"unchanged\"", "- description:\n- \"previous\"", "+ description:\n+ null"} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Error(want)
+		}
+	}
+	digest, _ := p.hash()
+	p.Payload.Expected["summary"] = "earlier"
+	altered, _ := p.hash()
+	if altered == digest {
+		t.Fatal("previous summary not bound")
 	}
 }

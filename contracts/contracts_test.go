@@ -133,7 +133,7 @@ func TestFirstWriteSlice(t *testing.T) {
 		{map[string]any{"description": "новое описание"}, true},
 		{map[string]any{"description": nil}, true},
 		{map[string]any{}, false},
-		{map[string]any{"summary": "другой заголовок"}, false},
+		{map[string]any{"summary": "другой заголовок"}, true},
 		{map[string]any{"description": nil, "assignee": nil}, false},
 		{map[string]any{"description": 42.0}, false},
 	} {

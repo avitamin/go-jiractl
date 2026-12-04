@@ -93,6 +93,9 @@ func TestObserveUpdatePreservesCurrentExplicitNullAndValidatesEditMetadata(t *te
 	if value, present := observed["description"]; !present || value != nil {
 		t.Fatalf("description null was not preserved: %#v", observed)
 	}
+	if len(observed) != 4 {
+		t.Fatalf("legacy update expected-state keys changed: %#v", observed)
+	}
 	if len(paths) != 2 || !strings.Contains(paths[0], "fields=project%2Cdescription") || paths[1] != "/jira/rest/api/2/issue/SAFE-1/editmeta" {
 		t.Fatalf("paths = %#v", paths)
 	}
@@ -147,6 +150,9 @@ func TestObserveTransitionValidatesMetadataAndExactHandoffLines(t *testing.T) {
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("calls = %d", calls.Load())
+	}
+	if len(observed) != 11 {
+		t.Fatalf("legacy handoff expected-state keys changed: %#v", observed)
 	}
 }
 

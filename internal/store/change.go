@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"regexp"
 
@@ -13,6 +14,7 @@ import (
 // A plan includes the input and the complete values read from Jira before the change.
 const maxChangePlanBytes = 64 << 20
 const maxChangeBytes = 1 << 20
+const maxChangeBaselineBytes = 1 << 20
 const maxChangeReceiptBytes = 16 << 10
 const changeRowOverheadBytes = 512
 
@@ -24,6 +26,7 @@ type ChangeRecord struct {
 	State    string
 	Plan     []byte
 	Approval []byte
+	Baseline []byte
 	Receipt  []byte
 }
 
@@ -34,12 +37,53 @@ func initializeChanges(db *sql.DB) error {
 		state TEXT NOT NULL CHECK(state IN ('planned','approved','applying','applied','failed','outcome_unknown')),
 		plan BLOB NOT NULL CHECK(length(plan) BETWEEN 1 AND 67108864),
 		approval BLOB CHECK(approval IS NULL OR length(approval) BETWEEN 1 AND 1048576),
+		baseline BLOB CHECK(baseline IS NULL OR length(baseline) BETWEEN 1 AND 1048576),
 		receipt BLOB CHECK(receipt IS NULL OR length(receipt) <= 16384)
 	)`)
 	if err != nil {
 		return openError("initialize_change_ledger", err)
 	}
+	if err := ensureChangeBaselineColumn(db); err != nil {
+		return err
+	}
 	return nil
+}
+
+func ensureChangeBaselineColumn(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return openError("initialize_change_ledger", err)
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`PRAGMA table_info(change_ledger)`)
+	if err != nil {
+		return openError("initialize_change_ledger", err)
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return openError("initialize_change_ledger", err)
+		}
+		found = found || name == "baseline"
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return openError("initialize_change_ledger", err)
+	}
+	if err := rows.Close(); err != nil {
+		return openError("initialize_change_ledger", err)
+	}
+	if found {
+		return tx.Commit()
+	}
+	if _, err := tx.Exec(`ALTER TABLE change_ledger ADD COLUMN baseline BLOB CHECK(baseline IS NULL OR length(baseline) BETWEEN 1 AND 1048576)`); err != nil {
+		return openError("initialize_change_ledger", err)
+	}
+	return tx.Commit()
 }
 
 func (s *Store) SaveChange(ctx context.Context, ref, profile string, plan []byte) error {
@@ -90,9 +134,9 @@ func (s *Store) Change(ctx context.Context, ref, profile string) (ChangeRecord, 
 
 func (s *Store) change(ctx context.Context, ref, profile string) (ChangeRecord, error) {
 	var rec ChangeRecord
-	var approval, receipt []byte
-	err := s.db.QueryRowContext(ctx, `SELECT ref,profile,state,plan,approval,receipt FROM change_ledger WHERE ref=? AND profile=?`, ref, profile).
-		Scan(&rec.Ref, &rec.Profile, &rec.State, &rec.Plan, &approval, &receipt)
+	var approval, baseline, receipt []byte
+	err := s.db.QueryRowContext(ctx, `SELECT ref,profile,state,plan,approval,baseline,receipt FROM change_ledger WHERE ref=? AND profile=?`, ref, profile).
+		Scan(&rec.Ref, &rec.Profile, &rec.State, &rec.Plan, &approval, &baseline, &receipt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ChangeRecord{}, invalidReference()
 	}
@@ -100,6 +144,7 @@ func (s *Store) change(ctx context.Context, ref, profile string) (ChangeRecord, 
 		return ChangeRecord{}, openError("read_change", err)
 	}
 	rec.Approval = approval
+	rec.Baseline = baseline
 	// applying reserves physical space with a zero-filled placeholder, not a
 	// receipt. Keep that implementation detail out of the domain record.
 	if rec.State != "applying" {
@@ -171,21 +216,31 @@ func (s *Store) approveChangeConflict(ctx context.Context, ref, profile string, 
 	return claimedChangeError(rec.State)
 }
 
-func (s *Store) ReserveChange(ctx context.Context, rec ChangeRecord) error {
+func (s *Store) ReserveChange(ctx context.Context, rec ChangeRecord, baseline []byte) error {
 	if !validChangeIdentity(rec.Ref, rec.Profile) {
 		return invalidReference()
 	}
-	if rec.State != "approved" || len(rec.Plan) == 0 || len(rec.Plan) > maxChangePlanBytes || len(rec.Approval) == 0 || len(rec.Approval) > maxChangeBytes {
-		return changePrecondition("reservation_input", "only an approved bounded change can be reserved")
+	if len(rec.Plan) == 0 || len(rec.Plan) > maxChangePlanBytes || len(rec.Approval) > maxChangeBytes || len(baseline) > maxChangeBaselineBytes {
+		return changePrecondition("reservation_input", "only a bounded eligible change and baseline can be reserved")
+	}
+	if !eligibleChangeReservation(rec) {
+		return changePrecondition("reservation_plan_ineligible", "stored plan state, version, risk, or protected fields do not permit reservation")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return openError("reserve_change", err)
 	}
 	defer tx.Rollback()
-	var previousReceiptBytes int64
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(length(receipt),0) FROM change_ledger
-		WHERE ref=? AND profile=? AND state='approved' AND plan=? AND approval=?`, rec.Ref, rec.Profile, rec.Plan, rec.Approval).Scan(&previousReceiptBytes)
+	var previousReceiptBytes, previousBaselineBytes int64
+	query := `SELECT COALESCE(length(receipt),0),COALESCE(length(baseline),0) FROM change_ledger
+		WHERE ref=? AND profile=? AND state=? AND plan=? AND approval=?`
+	args := []any{rec.Ref, rec.Profile, rec.State, rec.Plan, rec.Approval}
+	if rec.State == "planned" {
+		query = `SELECT COALESCE(length(receipt),0),COALESCE(length(baseline),0) FROM change_ledger
+			WHERE ref=? AND profile=? AND state='planned' AND plan=? AND approval IS NULL`
+		args = []any{rec.Ref, rec.Profile, rec.Plan}
+	}
+	err = tx.QueryRowContext(ctx, query, args...).Scan(&previousReceiptBytes, &previousBaselineBytes)
 	if errors.Is(err, sql.ErrNoRows) {
 		tx.Rollback()
 		return s.reserveChangeConflict(ctx, rec)
@@ -197,12 +252,19 @@ func (s *Store) ReserveChange(ctx context.Context, rec ChangeRecord) error {
 	if err != nil {
 		return err
 	}
-	additional := int64(maxChangeReceiptBytes) - previousReceiptBytes
+	additional := int64(maxChangeReceiptBytes+len(baseline)) - previousReceiptBytes - previousBaselineBytes
 	if additional > 0 && !fitsQuota(s.quota, used, additional) {
 		return changeQuotaError()
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE change_ledger SET state='applying',receipt=zeroblob(?)
-		WHERE ref=? AND profile=? AND state='approved' AND plan=? AND approval=?`, maxChangeReceiptBytes, rec.Ref, rec.Profile, rec.Plan, rec.Approval)
+	update := `UPDATE change_ledger SET state='applying',receipt=zeroblob(?),baseline=?
+		WHERE ref=? AND profile=? AND state=? AND plan=? AND approval=?`
+	updateArgs := []any{maxChangeReceiptBytes, nullableBytes(baseline), rec.Ref, rec.Profile, rec.State, rec.Plan, rec.Approval}
+	if rec.State == "planned" {
+		update = `UPDATE change_ledger SET state='applying',receipt=zeroblob(?),baseline=?
+			WHERE ref=? AND profile=? AND state='planned' AND plan=? AND approval IS NULL`
+		updateArgs = []any{maxChangeReceiptBytes, nullableBytes(baseline), rec.Ref, rec.Profile, rec.Plan}
+	}
+	result, err := tx.ExecContext(ctx, update, updateArgs...)
 	if err != nil {
 		return openError("reserve_change", err)
 	}
@@ -215,6 +277,53 @@ func (s *Store) ReserveChange(ctx context.Context, rec ChangeRecord) error {
 		return nil
 	}
 	return changePrecondition("change_conflict", "change state changed concurrently")
+}
+
+type changePlanReservation struct {
+	Payload struct {
+		Version   string `json:"schema_version"`
+		Risk      string `json:"risk"`
+		Operation string `json:"operation"`
+		Input     struct {
+			Fields map[string]json.RawMessage `json:"fields"`
+		} `json:"input"`
+	} `json:"payload"`
+}
+
+func eligibleChangeReservation(rec ChangeRecord) bool {
+	var plan changePlanReservation
+	if err := json.Unmarshal(rec.Plan, &plan); err != nil {
+		return false
+	}
+	protected := false
+	for _, field := range []string{"summary", "description"} {
+		_, protectedField := plan.Payload.Input.Fields[field]
+		protected = protected || protectedField
+	}
+	switch rec.State {
+	case "planned":
+		return len(rec.Approval) == 0 && plan.Payload.Version == "jiractl.plan.v2" && plan.Payload.Risk == "low" && !protected
+	case "approved":
+		if len(rec.Approval) == 0 || (plan.Payload.Version != "jiractl.plan.v1" && plan.Payload.Version != "jiractl.plan.v2") {
+			return false
+		}
+		if plan.Payload.Version == "jiractl.plan.v2" && plan.Payload.Risk == "low" {
+			return false
+		}
+		if plan.Payload.Version == "jiractl.plan.v1" && plan.Payload.Risk == "low" && protected {
+			return false
+		}
+		return plan.Payload.Risk == "low" || plan.Payload.Risk == "medium"
+	default:
+		return false
+	}
+}
+
+func nullableBytes(value []byte) any {
+	if len(value) == 0 {
+		return nil
+	}
+	return value
 }
 
 func (s *Store) reserveChangeConflict(ctx context.Context, rec ChangeRecord) error {
@@ -271,7 +380,7 @@ func changePrecondition(reason, message string) error {
 
 func changeLedgerUsage(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var used int64
-	err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(length(plan)+COALESCE(length(approval),0)+COALESCE(length(receipt),0)+?),0)
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(length(plan)+COALESCE(length(approval),0)+COALESCE(length(baseline),0)+COALESCE(length(receipt),0)+?),0)
 		FROM change_ledger`, changeRowOverheadBytes).Scan(&used)
 	if err != nil || used < 0 {
 		return 0, openError("check_change_quota", err)
