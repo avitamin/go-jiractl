@@ -96,7 +96,6 @@ func (i *invocation) registerChanges() {
 			}
 			i.ns = ns
 			var data any
-			source := "local"
 			switch action.name {
 			case "show":
 				data, err = svc.Show(ctx, args[0])
@@ -105,17 +104,51 @@ func (i *invocation) registerChanges() {
 			case "apply":
 				data, err = svc.Apply(ctx, args[0])
 			case "reconcile":
-				source = "jira"
-				data, err = svc.Reconcile(ctx, args[0])
+				evidence, err := svc.Reconcile(ctx, args[0])
+				if err != nil {
+					return domain.Response{}, err
+				}
+				return reconcileResponse(id, ns.Profile, evidence), nil
 			}
 			if err != nil {
 				return domain.Response{}, err
 			}
-			return domain.Success(id, ns.Profile, source, data), nil
+			return domain.Success(id, ns.Profile, "local", data), nil
 		})
 		group.AddCommand(cmd)
 	}
 	i.root.AddCommand(group)
+}
+
+func reconcileResponse(command, profile string, data map[string]any) domain.Response {
+	r := domain.Success(command, profile, "jira", data)
+	if reconcileIncomplete(data) {
+		r.Status = "partial"
+		r.Meta.Complete = false
+		r.Error = domain.Failure("PARTIAL_RESULT", "Jira reconciliation is incomplete", 9)
+	}
+	return r
+}
+
+func reconcileIncomplete(evidence map[string]any) bool {
+	if _, failed := evidence["status_read_error"]; failed {
+		return true
+	}
+	if complete, reported := evidence["complete"].(bool); reported && !complete {
+		return true
+	}
+	switch evidence["comment_observation"] {
+	case "read_unavailable", "incomplete_baseline", "incomplete_read":
+		return true
+	case "no_baseline":
+		// A handoff transition requires the pre-send baseline to distinguish
+		// the comment sent by this plan. Successful status observation marks
+		// this as a compound transition rather than standalone comment.add.
+		_, compound := evidence["observed_status_id"]
+		return compound
+	default:
+		return false
+	}
 }
 
 func (i *invocation) registerMetadata() {

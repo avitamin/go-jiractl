@@ -17,6 +17,7 @@
       "minLength": 1
     },
     "fields": {
+      "description": "Supply only fields required by the selected Jira transition screen.",
       "type": "object",
       "not": {
         "required": [

@@ -131,3 +131,27 @@ func TestObserveInlineHandoffRejectsJoinedEvidenceBeforeWrite(t *testing.T) {
 		t.Fatalf("invalid handoff reached HTTP: %d", posts.Load())
 	}
 }
+
+func TestInlineHandoffRejectsCredentialsInAdditionalDeploymentLineBeforeHTTP(t *testing.T) {
+	const body = "Стенд: stage\nВерсия: 1.2.3\nВыкладка: https://deploy.example.test/1.2.3\nВыкладка: https://user:synthetic@deploy.example.test/other"
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client := writeClientForServer(t, server)
+	input := map[string]any{"issue": "SAFE-1", "transition_id": "31", "handoff": map[string]any{
+		"environment": "stage", "version": "1.2.3", "deployment_url": "https://deploy.example.test/1.2.3",
+		"comment": map[string]any{"body": body, "format": "plain"},
+	}}
+
+	_, err := client.Observe(context.Background(), "issue.transition", input)
+	assertDomainError(t, err, "INVALID_ARGUMENT", 2)
+	_, err = client.SendChange(context.Background(), "issue.transition", "SAFE-1", input)
+	assertDomainError(t, err, "INVALID_ARGUMENT", 2)
+	if requests.Load() != 0 {
+		t.Fatalf("invalid inline handoff reached HTTP: %d", requests.Load())
+	}
+}

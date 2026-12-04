@@ -553,14 +553,14 @@ func (s *Service) Reconcile(ctx context.Context, ref string) (map[string]any, er
 			if err != nil {
 				evidence["status_read_error"] = domain.AsError(err).Code
 			}
-			evidence["matches"] = false
 		} else if p.Payload.Operation == "issue.transition" {
 			var status struct{ ID string }
 			if json.Unmarshal(issue.Fields["status"], &status) != nil || status.ID == "" {
 				evidence["status_read_error"] = "missing_status"
+			} else {
+				evidence["matches"] = status.ID == str(p.Payload.Expected, "to_status_id")
 			}
 			evidence["observed_status_id"] = status.ID
-			evidence["matches"] = status.ID != "" && status.ID == str(p.Payload.Expected, "to_status_id")
 		} else {
 			matches := len(keys) > 0
 			results := map[string]string{}

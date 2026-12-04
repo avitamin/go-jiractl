@@ -230,8 +230,11 @@ func TestRecoverySaved204SurvivesReadFailureAfterReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcile after GET failure: %v", err)
 	}
-	if evidence["state"] != "applied" || evidence["status_read_error"] != "TRANSPORT_FAILED" || evidence["matches"] != false {
+	if evidence["state"] != "applied" || evidence["status_read_error"] != "TRANSPORT_FAILED" {
 		t.Fatalf("reconcile evidence = %#v", evidence)
+	}
+	if _, compared := evidence["matches"]; compared {
+		t.Fatalf("failed read reported a comparison result: %#v", evidence)
 	}
 	if _, ok := evidence["receipt"].(json.RawMessage); !ok {
 		t.Fatalf("saved receipt missing from evidence: %#v", evidence)

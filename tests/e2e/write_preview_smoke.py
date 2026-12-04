@@ -114,6 +114,7 @@ class JiraState:
         self.requests: list[dict] = []
         self.transition_payloads: list[dict] = []
         self.delay_next_transition_response = False
+        self.deny_issue_read = False
         self.writes = {"comment": 0, "update": 0, "transition": 0}
 
 
@@ -196,7 +197,12 @@ class JiraHandler(http.server.BaseHTTPRequestHandler):
         if path == "/rest/api/2/myself":
             self.send_json(200, {"key": "synthetic-owner"})
         elif path in ("/rest/api/2/issue/APP-1", "/rest/api/2/issue/10001"):
-            self.send_json(200, self.issue())
+            with self.state.lock:
+                denied = self.state.deny_issue_read
+            if denied:
+                self.send_json(403, {})
+            else:
+                self.send_json(200, self.issue())
         elif path in ("/rest/api/2/issue/APP-1/editmeta", "/rest/api/2/issue/10001/editmeta"):
             self.send_json(
                 200,
@@ -290,22 +296,10 @@ class JiraHandler(http.server.BaseHTTPRequestHandler):
                 )
             expected_payload = {"transition": {"id": transition_id}}
             inline_comment = None
-            update = payload.get("update")
-            if update is not None:
-                comments = update.get("comment") if isinstance(update, dict) else None
-                if not isinstance(comments, list) or len(comments) != 1 or set(comments[0]) != {"add"}:
-                    self.send_json(400, {})
-                    return
-                inline_comment = comments[0]["add"]
+            if (status_id, transition_id) == ("10", "31"):
+                inline_comment = {"body": HANDOFF_BODY}
                 expected_payload["update"] = {"comment": [{"add": inline_comment}]}
-            if "fields" in payload:
-                expected_payload["fields"] = payload["fields"]
-            if (
-                target_status_id is None
-                or payload != expected_payload
-                or (status_id, transition_id) == ("10", "31")
-                and inline_comment != {"body": HANDOFF_BODY}
-            ):
+            if target_status_id is None or payload != expected_payload:
                 self.send_json(400, {})
                 return
             with self.state.lock:
@@ -791,6 +785,22 @@ def run_inner(binary: pathlib.Path, evidence_dir: pathlib.Path) -> int:
             or successful_reconcile.get("receipt") != transition_receipt
         ):
             raise RuntimeError("successful compound transition did not preserve receipt and read evidence")
+
+        with state.lock:
+            state.deny_issue_read = True
+        partial = cli(binary, config, env, ["change", "reconcile", transition_ref], expected=9)
+        with state.lock:
+            state.deny_issue_read = False
+        if (
+            partial["status"] != "partial"
+            or partial["meta"]["complete"] is not False
+            or partial["error"]["code"] != "PARTIAL_RESULT"
+            or not partial["data"].get("status_read_error")
+            or "matches" in partial["data"]
+            or partial["data"].get("receipt") != transition_receipt
+            or partial["data"].get("first_observed_comment_id") != "501"
+        ):
+            raise RuntimeError("failed status read did not preserve independent reconciliation evidence")
 
         # Reset only the synthetic fixture state and create a separate plan for
         # the ambiguous-response path. The first applied plan remains durable.

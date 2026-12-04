@@ -114,28 +114,32 @@ func TestV2ApplicableRuleChange(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			r := newFlowRig(t)
 			r.risk = "medium"
-			changed := false
+			commentRules := map[string]string{"200": "low", "other": "low"}
 			replaceAccess(r, func(a *access) {
 				original := a.rule
 				a.rule = func(project, op, from, edge, to string) (changeauth.Rule, error) {
-					rule, err := original(project, op, from, edge, to)
-					if op == "comment.add" {
-						if project != "200" || from != "" || edge != "" || to != "" {
-							t.Fatal("wrong comment permission scope")
-						}
-						rule.Risk = "low"
-						if changed && mode == "revoke_comment" {
-							return rule, denied("comment permission revoked")
-						}
-						if changed && (mode == "comment_risk" || project == "other") {
-							rule.Risk = "medium"
-						}
+					if op != "comment.add" {
+						return original(project, op, from, edge, to)
 					}
-					return rule, err
+					if from != "" || edge != "" || to != "" {
+						t.Fatal("wrong comment permission scope")
+					}
+					risk, ok := commentRules[project]
+					if !ok {
+						return changeauth.Rule{}, denied("comment permission revoked")
+					}
+					return changeauth.Rule{Risk: risk}, nil
 				}
 			})
 			p := r.planApprove("issue.transition", qaInput())
-			changed = true
+			switch mode {
+			case "elsewhere":
+				commentRules["other"] = "medium"
+			case "revoke_comment":
+				delete(commentRules, "200")
+			case "comment_risk":
+				commentRules["200"] = "medium"
+			}
 			_, err := r.service.Apply(ctx, p.Ref)
 			if mode == "elsewhere" {
 				if err != nil || r.writeCount("transition") != 1 {
@@ -148,6 +152,36 @@ func TestV2ApplicableRuleChange(t *testing.T) {
 				t.Fatal("policy change allowed send")
 			}
 		})
+	}
+}
+
+func TestV2HandoffRequiresCommentPermissionAtPlan(t *testing.T) {
+	ctx := context.Background()
+	r := newFlowRig(t) // Low-risk transition with handoff enabled.
+	commentAllowed := false
+	replaceAccess(r, func(a *access) {
+		original := a.rule
+		a.rule = func(project, op, from, edge, to string) (changeauth.Rule, error) {
+			if op != "comment.add" {
+				return original(project, op, from, edge, to)
+			}
+			if !commentAllowed {
+				return changeauth.Rule{}, denied("comment permission missing")
+			}
+			return changeauth.Rule{Risk: "medium"}, nil
+		}
+	})
+	_, err := r.service.Plan(ctx, "issue.transition", []byte(qaInput()))
+	requireCode(t, err, "POLICY_DENIED")
+	commentAllowed = true
+	p, err := r.service.Plan(ctx, "issue.transition", []byte(qaInput()))
+	if err != nil || p.Payload.Risk != "medium" {
+		t.Fatalf("handoff risk: %v, err: %v", p.Payload.Risk, err)
+	}
+	_, err = r.service.Apply(ctx, p.Ref)
+	requireCode(t, err, "POLICY_DENIED")
+	if r.writeCount("transition") != 0 {
+		t.Fatal("unsigned compound plan sent to Jira")
 	}
 }
 

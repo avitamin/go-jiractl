@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/avitamin/go-jiractl/internal/application"
@@ -17,8 +18,9 @@ type commentBaseline struct {
 }
 
 type commentScan struct {
-	Baseline commentBaseline
-	Matches  []string
+	Baseline         commentBaseline
+	Matches          []string
+	AuthorIncomplete bool
 }
 
 // Bound both the number of responses and the time spent on a changing collection.
@@ -62,16 +64,22 @@ func scanComments(ctx context.Context, client application.Reader, id string, wan
 			}
 			seen[c.ID] = true
 			scan.Baseline.IDs = append(scan.Baseline.IDs, c.ID)
-			author := "name:" + c.Author.Name
-			if c.Author.Key != "" {
-				author = "key:" + c.Author.Key
-			}
-			if wanted != nil && !excluded[c.ID] && author == principal && c.Body == str(wanted, "body") && sameVisibility(wanted["visibility"], c.Visibility) {
-				scan.Matches = append(scan.Matches, c.ID)
+			if wanted != nil && !excluded[c.ID] && c.Body == str(wanted, "body") && sameVisibility(wanted["visibility"], c.Visibility) {
+				match, known := sameCommentAuthor(principal, c.Author.Key, c.Author.Name)
+				switch {
+				case match:
+					scan.Matches = append(scan.Matches, c.ID)
+				case !known:
+					scan.AuthorIncomplete = true
+				}
 			}
 		}
 		offset += len(comments)
 		if offset == total {
+			if scan.AuthorIncomplete {
+				scan.Baseline.Reason = "comment_author_missing"
+				return scan
+			}
 			scan.Baseline.Complete = true
 			return scan
 		}
@@ -82,4 +90,21 @@ func scanComments(ctx context.Context, client application.Reader, id string, wan
 	}
 	scan.Baseline.Reason = "page_budget"
 	return scan
+}
+
+func sameCommentAuthor(principal, key, name string) (match, known bool) {
+	switch {
+	case strings.HasPrefix(principal, "key:"):
+		if key == "" {
+			return false, false
+		}
+		return key == strings.TrimPrefix(principal, "key:"), true
+	case strings.HasPrefix(principal, "name:"):
+		if name == "" {
+			return false, false
+		}
+		return name == strings.TrimPrefix(principal, "name:"), true
+	default:
+		return false, false
+	}
 }

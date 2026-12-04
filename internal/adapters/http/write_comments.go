@@ -1,13 +1,35 @@
 package http
 
-import "github.com/avitamin/go-jiractl/internal/domain"
+import (
+	"net/url"
+	"strings"
+
+	"github.com/avitamin/go-jiractl/internal/domain"
+)
 
 func validateInlineHandoffComment(body, format string, visibility map[string]any) error {
 	if body == "" || format != "jira-wiki" && format != "plain" {
 		return domain.Failure("INVALID_ARGUMENT", "inline handoff comment is invalid", 2)
 	}
+	if err := validateDeploymentLinks(body); err != nil {
+		return err
+	}
 	if visibility != nil && validateVisibility(visibility) != nil {
 		return domain.Failure("INVALID_ARGUMENT", "inline handoff comment visibility is invalid", 2)
+	}
+	return nil
+}
+
+func validateDeploymentLinks(body string) error {
+	for _, line := range strings.Split(body, "\n") {
+		value, isDeploymentLine := strings.CutPrefix(strings.TrimSpace(line), "Выкладка:")
+		if !isDeploymentLine {
+			continue
+		}
+		parsed, err := url.Parse(strings.TrimSpace(value))
+		if err == nil && parsed.User != nil {
+			return domain.Failure("INVALID_ARGUMENT", "deployment link must not contain credentials", 2)
+		}
 	}
 	return nil
 }

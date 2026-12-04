@@ -497,14 +497,8 @@ func validateCommentInput(input map[string]any) error {
 	if !ok || body == "" {
 		return domain.Failure("INVALID_ARGUMENT", "comment body is required", 2)
 	}
-	// A handoff publishes the deployment URL during the comment step. Catch
-	// embedded credentials here, before the subsequent transition is planned.
-	for _, line := range strings.Split(body, "\n") {
-		if raw, ok := strings.CutPrefix(strings.TrimSpace(line), "Выкладка: "); ok {
-			if u, err := url.Parse(raw); err == nil && u.User != nil {
-				return domain.Failure("INVALID_ARGUMENT", "deployment link must not contain credentials", 2)
-			}
-		}
+	if err := validateDeploymentLinks(body); err != nil {
+		return err
 	}
 	format, ok := input["format"].(string)
 	if !ok || format != "jira-wiki" && format != "plain" {
