@@ -237,6 +237,34 @@ func TestV2PlanRequiresHandoffRules(t *testing.T) {
 	if err := s.Validate(plan); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("v3", func(t *testing.T) {
+		rule := p["rules"].([]any)[0].(map[string]any)
+		rule["handoff_mode"] = "comment_first"
+		p["steps"] = []any{"comment.add", "issue.transition"}
+		if s.Validate(plan) == nil {
+			t.Fatal("accepted v3 steps under v2")
+		}
+		p["schema_version"] = "jiractl.plan.v3"
+		p["risk"] = "medium"
+		if err := s.Validate(plan); err != nil {
+			t.Fatal(err)
+		}
+		p["steps"] = []any{"issue.transition"}
+		if s.Validate(plan) == nil {
+			t.Fatal("accepted unsigned source for transition-only steps")
+		}
+		p["resume"] = map[string]any{"plan_ref": "p_0123456789abcdef0123456789abcdef", "comment_id": "123"}
+		if err := s.Validate(plan); err != nil {
+			t.Fatal(err)
+		}
+		p["risk"] = "low"
+		if s.Validate(plan) == nil {
+			t.Fatal("accepted low v3")
+		}
+	})
+	delete(p, "steps")
+	delete(p, "resume")
+	p["schema_version"] = "jiractl.plan.v2"
 	delete(p, "rules")
 	if err := s.Validate(plan); err == nil {
 		t.Fatal("accepted v2 plan without rules")

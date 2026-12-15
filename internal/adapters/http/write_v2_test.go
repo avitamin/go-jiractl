@@ -99,6 +99,75 @@ func TestObserveAndSendInlineHandoffUsesOneTransitionPost(t *testing.T) {
 	}
 }
 
+func TestObserveInlineHandoffReportsRequiredCommentField(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		want        bool
+	}{
+		{name: "required", field: `"comment":{"required":true,"schema":{"type":"any"},"operations":["add"]}`, want: true},
+		{name: "optional", field: `"comment":{"required":false,"schema":{"type":"any"},"operations":["add"]}`},
+		{name: "absent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/jira/rest/api/2/issue/SAFE-1":
+					writeJSON(t, w, `{"id":"10001","key":"SAFE-1","fields":{"project":{"id":"101"},"status":{"id":"1","name":"Open"}}}`)
+				case "/jira/rest/api/2/issue/SAFE-1/transitions":
+					fields := "{}"
+					if tc.field != "" {
+						fields = "{" + tc.field + "}"
+					}
+					writeJSON(t, w, `{"transitions":[{"id":"31","name":"Ready","to":{"id":"5","name":"QA"},"fields":`+fields+`}]}`)
+				default:
+					t.Fatalf("unexpected request: %s", r.URL.RequestURI())
+				}
+			}))
+			defer server.Close()
+			client := writeClientForServer(t, server)
+			body := "Стенд: test\nВерсия: 1\nВыкладка: https://deploy.example.test/1"
+			observed, err := client.Observe(context.Background(), "issue.transition", map[string]any{"issue": "SAFE-1", "transition_id": "31", "handoff": map[string]any{"environment": "test", "version": "1", "deployment_url": "https://deploy.example.test/1", "comment": map[string]any{"body": body, "format": "plain"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, present := observed["comment_required_on_screen"]
+			if present != tc.want || (present && got != true) {
+				t.Fatalf("observed = %#v", observed)
+			}
+		})
+	}
+}
+
+func TestVerifyCommentReadsExactIssueScopedComment(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/jira/rest/api/2/issue/10001/comment/9001" {
+			t.Fatalf("unexpected request: %s", r.URL.RequestURI())
+		}
+		writeJSON(t, w, `{"id":"9001","body":"line one\r\nline two","author":{"key":"owner-key","name":"owner-name"},"visibility":{"type":"role","value":"Developers"}}`)
+	}))
+	defer server.Close()
+	client := writeClientForServer(t, server)
+	want := map[string]any{"body": "line one\nline two", "visibility": map[string]any{"type": "role", "value": "Developers"}}
+	if err := client.VerifyComment(context.Background(), "10001", "9001", "key:owner-key", want); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.VerifyComment(context.Background(), "10001", "9001", "name:owner-name", want); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, principal string
+		comment         map[string]any
+	}{
+		{name: "author", principal: "key:other", comment: want},
+		{name: "body", principal: "key:owner-key", comment: map[string]any{"body": "different", "visibility": want["visibility"]}},
+		{name: "visibility", principal: "key:owner-key", comment: map[string]any{"body": "line one\nline two"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertDomainError(t, client.VerifyComment(context.Background(), "10001", "9001", tc.principal, tc.comment), "PRECONDITION_FAILED", 7)
+		})
+	}
+}
+
 func TestObserveInlineHandoffRejectsJoinedEvidenceBeforeWrite(t *testing.T) {
 	const body = "Стенд: stage Версия: 1.2.3 Выкладка: https://deploy.example.test/1.2.3"
 	var posts atomic.Int32

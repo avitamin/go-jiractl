@@ -64,7 +64,7 @@ func scanComments(ctx context.Context, client application.Reader, id string, wan
 			}
 			seen[c.ID] = true
 			scan.Baseline.IDs = append(scan.Baseline.IDs, c.ID)
-			if wanted != nil && !excluded[c.ID] && c.Body == str(wanted, "body") && sameVisibility(wanted["visibility"], c.Visibility) {
+			if wanted != nil && !excluded[c.ID] && strings.ReplaceAll(c.Body, "\r\n", "\n") == strings.ReplaceAll(str(wanted, "body"), "\r\n", "\n") && sameVisibility(wanted["visibility"], c.Visibility) {
 				match, known := sameCommentAuthor(principal, c.Author.Key, c.Author.Name)
 				switch {
 				case match:

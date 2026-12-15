@@ -31,21 +31,26 @@ handoff = false
 operation = "issue.update"
 risk = "medium"
 
-# В начале работы разрешите переход из каждого подходящего исходного статуса.
-# Возьмите три ID для каждого ребра из metadata transitions соответствующей задачи.
+# В начале работы разрешите только проверенные типы и переходы. take_work
+# разрешает назначить свободную задачу только на текущую Jira-учётную запись,
+# если экран перехода предлагает поле assignee с операцией set.
 [[sites.projects.rules]]
 operation = "issue.transition"
 from_status_id = "REPLACE_WITH_REOPENED_STATUS_ID"
 transition_id = "REPLACE_WITH_START_FROM_REOPENED_TRANSITION_ID"
 to_status_id = "REPLACE_WITH_WORKING_STATUS_ID"
-risk = "medium"
+risk = "low"
+take_work = true
+issue_type_ids = ["REPLACE_WITH_ISSUE_TYPE_ID"]
 
 [[sites.projects.rules]]
 operation = "issue.transition"
 from_status_id = "REPLACE_WITH_OPEN_STATUS_ID"
 transition_id = "REPLACE_WITH_START_FROM_OPEN_TRANSITION_ID"
 to_status_id = "REPLACE_WITH_WORKING_STATUS_ID"
-risk = "medium"
+risk = "low"
+take_work = true
+issue_type_ids = ["REPLACE_WITH_ISSUE_TYPE_ID"]
 
 # Если «Открытый бэклог» в вашей Jira один статус, достаточно одного
 # соответствующего правила вместо отдельных правил для «Открыт» и «Бэклог».
@@ -54,15 +59,19 @@ operation = "issue.transition"
 from_status_id = "REPLACE_WITH_BACKLOG_STATUS_ID"
 transition_id = "REPLACE_WITH_START_FROM_BACKLOG_TRANSITION_ID"
 to_status_id = "REPLACE_WITH_WORKING_STATUS_ID"
-risk = "medium"
+risk = "low"
+take_work = true
+issue_type_ids = ["REPLACE_WITH_ISSUE_TYPE_ID"]
 
-# После создания MR агент передаёт в подписываемом плане web_url из GitLab.
+# После создания MR агент подтверждает его web_url и передаёт задачу на ревью.
+# Ссылка входит в digest, но для low-перехода отдельная подпись не нужна.
 [[sites.projects.rules]]
 operation = "issue.transition"
 from_status_id = "REPLACE_WITH_WORKING_STATUS_ID"
 transition_id = "REPLACE_WITH_CODE_REVIEW_TRANSITION_ID"
 to_status_id = "REPLACE_WITH_CODE_REVIEW_STATUS_ID"
-risk = "medium"
+risk = "low"
+issue_type_ids = ["REPLACE_WITH_ISSUE_TYPE_ID"]
 require_merge_request_url = true
 
 # После проверки выкладки QA требует также comment.add этого проекта.
@@ -72,5 +81,7 @@ operation = "issue.transition"
 from_status_id = "REPLACE_WITH_FROM_STATUS_ID"
 transition_id = "REPLACE_WITH_TRANSITION_ID"
 to_status_id = "REPLACE_WITH_TO_STATUS_ID"
-risk = "low"
+risk = "medium"
+issue_type_ids = ["REPLACE_WITH_ISSUE_TYPE_ID"]
 handoff = true
+handoff_mode = "comment_first"

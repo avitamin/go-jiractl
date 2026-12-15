@@ -17,6 +17,7 @@ func TestReconcileIncompleteEvidenceProducesPartialResult(t *testing.T) {
 		partial  bool
 	}{
 		{name: "issue read failed", evidence: map[string]any{"status_read_error": "TRANSPORT_FAILED"}, partial: true},
+		{name: "assignee read failed", evidence: map[string]any{"status_matches": true, "assignee_read_error": "missing_assignee"}, partial: true},
 		{name: "identity read failed", evidence: map[string]any{"comment_observation": "read_unavailable"}, partial: true},
 		{name: "comment scan incomplete", evidence: map[string]any{"comment_observation": "incomplete_read"}, partial: true},
 		{name: "baseline incomplete", evidence: map[string]any{"comment_observation": "incomplete_baseline"}, partial: true},

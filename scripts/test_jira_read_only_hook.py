@@ -309,6 +309,33 @@ class PolicyTest(unittest.TestCase):
         self.assertTrue(self.blocked(result))
         self.assertNotIn(secret, json.dumps(result))
 
+    def test_workflow_is_opt_in_and_direct_only(self):
+        command = hook.PREVIEW + " change apply p_" + "a0" * 16
+        event = {"hook_event_name": "PreToolUse", "tool_name": "exec_command",
+                 "tool_input": {"cmd": command}}
+        self.assertTrue(self.blocked(hook.evaluate(event)))
+        self.assertEqual({}, hook.evaluate(event, workflow=True))
+        bash = dict(event, tool_name="Bash", tool_input={"command": command})
+        self.assertEqual({}, hook.evaluate(bash, workflow=True))
+        self.assertTrue(self.blocked(hook.evaluate(bash)))
+        self.assertTrue(self.blocked(hook.evaluate(dict(event, agent_id="worker"), workflow=True)))
+        for bad in (command[:-1], command + "0", command + " --debug", command + " && true",
+                    "env " + command, "echo ok; " + command, command + "\n",
+                    command.replace("apply", "approve"), command.replace(hook.PREVIEW, "jiractl"),
+                    command.replace(hook.PREVIEW, "./build/v0.2/jiractl")):
+            with self.subTest(bad=bad):
+                self.assertTrue(self.blocked(hook.evaluate(dict(event, tool_input={"cmd": bad}), workflow=True)))
+
+    def test_workflow_registration(self):
+        config = json.loads((ROOT / ".codex/hooks.json").read_text())
+        configure_dev_hooks.render(config, SCRIPT, workflow=True)
+        expected = f"python3 -I {shlex.quote(str(SCRIPT))} --workflow || exit 2"
+        for name in configure_dev_hooks.EVENTS:
+            self.assertIn(expected, [h["command"] for group in config["hooks"][name] for h in group["hooks"]])
+        for name, expected_text in (("SessionStart", "medium"), ("SubagentStart", "только для чтения")):
+            output = hook.evaluate({"hook_event_name": name}, workflow=True)
+            self.assertIn(expected_text, output["hookSpecificOutput"]["additionalContext"])
+
     def test_start_reminders(self):
         for name in ("SessionStart", "SubagentStart"):
             for source in ("startup", "resume", "compact", "clear"):

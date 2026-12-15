@@ -49,25 +49,34 @@ func changeInput(path string, stdin io.Reader) ([]byte, error) {
 
 func (i *invocation) registerChanges() {
 	group := &cobra.Command{Use: "change", Short: "Plan and apply one policy-authorized Jira change"}
-	plan := &cobra.Command{Use: "plan --operation OP --input PATH|-", Short: "Read Jira and save an immutable plan with the policy's expiry", Args: cobra.NoArgs}
+	plan := &cobra.Command{Use: "plan (--operation OP --input PATH|- | --resume PLAN_REF)", Short: "Read Jira and save an immutable plan with the policy's expiry", Args: cobra.NoArgs}
 	plan.Long = "Read Jira and save an immutable plan with the policy's expiry. " +
 		"For QA, verify the deployed release and include handoff.comment in the transition input. For a code-review transition include merge_request_url from the MR confirmed by the agent in GitLab. " +
+		"A take_work policy rule may derive assignment to the current Jira user; do not pass fields.assignee for that rule. " +
 		"Use metadata transitions KEY for the current transition ID and required Jira fields."
-	var op, path string
+	var op, path, resume string
 	plan.Flags().StringVar(&op, "operation", "", "comment.add, issue.update (summary and/or description), or issue.transition")
 	plan.Flags().StringVar(&path, "input", "", "JSON input file or - for stdin (up to 1 MiB)")
-	_ = plan.MarkFlagRequired("operation")
-	_ = plan.MarkFlagRequired("input")
+	plan.Flags().StringVar(&resume, "resume", "", "Re-sign only the unsent QA transition after expiry, reusing the recorded comment ID")
+	plan.MarkFlagsMutuallyExclusive("resume", "operation")
+	plan.MarkFlagsMutuallyExclusive("resume", "input")
+	plan.MarkFlagsRequiredTogether("operation", "input")
+	plan.MarkFlagsOneRequired("operation", "resume")
 	plan.RunE = i.handler("change.plan", func(ctx context.Context, cmd *cobra.Command, _ []string) (domain.Response, error) {
-		b, err := changeInput(path, cmd.InOrStdin())
-		if err != nil {
-			return domain.Response{}, err
-		}
 		svc, err := i.changeService()
 		if err != nil {
 			return domain.Response{}, err
 		}
-		p, err := svc.Plan(ctx, op, b)
+		var p change.Plan
+		if cmd.Flags().Changed("resume") {
+			p, err = svc.Resume(ctx, resume)
+		} else {
+			b, readErr := changeInput(path, cmd.InOrStdin())
+			if readErr != nil {
+				return domain.Response{}, readErr
+			}
+			p, err = svc.Plan(ctx, op, b)
+		}
 		if err != nil {
 			return domain.Response{}, err
 		}
@@ -78,8 +87,8 @@ func (i *invocation) registerChanges() {
 	for _, action := range []struct{ name, short string }{
 		{"show", "Read the saved plan and its local state"},
 		{"approve", "Sign a medium-risk plan in your terminal; trusted v2 low needs no approval"},
-		{"apply", "Send once (trusted v2 low or owner-approved), or return the saved receipt"},
-		{"reconcile", "Read Jira evidence for this plan without sending another change"},
+		{"apply", "Send each authorized step once, or return the saved receipt"},
+		{"reconcile", "Read Jira evidence without writing. For QA, matches requires the target status and one newly observed matching comment"},
 	} {
 		id := "change." + action.name
 		cmd := &cobra.Command{Use: action.name + " PLAN_REF", Short: action.short, Args: cobra.ExactArgs(1)}
@@ -132,6 +141,9 @@ func reconcileResponse(command, profile string, data map[string]any) domain.Resp
 
 func reconcileIncomplete(evidence map[string]any) bool {
 	if _, failed := evidence["status_read_error"]; failed {
+		return true
+	}
+	if _, failed := evidence["assignee_read_error"]; failed {
 		return true
 	}
 	if complete, reported := evidence["complete"].(bool); reported && !complete {

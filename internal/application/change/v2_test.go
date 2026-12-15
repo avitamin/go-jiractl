@@ -3,17 +3,128 @@ package change
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/url"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/avitamin/go-jiractl/internal/changeauth"
+	"github.com/avitamin/go-jiractl/internal/domain"
 )
 
 func qaInput() string {
 	return `{"issue":"APP-1","transition_id":"31","handoff":{"environment":"staging","version":"1.2.3","deployment_url":"https://deploy.example/releases/123","comment":{"format":"plain","body":` + mustJSON(handoffBody) + `}}}`
+}
+
+func TestTakeWorkDerivesAssignmentAndReconcilesSameTransition(t *testing.T) {
+	r := newFlowRig(t)
+	r.handoff = false
+	r.takeWork = true
+	r.issueTypeIDs = []string{"100"}
+	r.upstream.transitionAssignee = &fieldMetadataFixture{}
+
+	p, err := r.service.Plan(context.Background(), "issue.transition", []byte(`{"issue":"APP-1","transition_id":"31"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, supplied := p.Payload.Input["fields"]; supplied {
+		t.Fatalf("caller input was rewritten: %#v", p.Payload.Input)
+	}
+	if !reflect.DeepEqual(p.Payload.Expected["assignee_before"], nil) ||
+		!reflect.DeepEqual(p.Payload.Expected["derived_assignee"], map[string]any{"name": "automation.name"}) {
+		t.Fatalf("derived ownership was not pinned: %#v", p.Payload.Expected)
+	}
+	r.apply(p)
+	requests := r.requestsSince(0)
+	var transition wireRequest
+	for _, request := range requests {
+		if request.method == http.MethodPost && strings.HasSuffix(request.path, "/transitions") {
+			transition = request
+		}
+	}
+	var payload map[string]any
+	if transition.body == "" || json.Unmarshal([]byte(transition.body), &payload) != nil ||
+		!reflect.DeepEqual(payload["fields"], map[string]any{"assignee": map[string]any{"name": "automation.name"}}) {
+		t.Fatalf("transition payload = %s", transition.body)
+	}
+	evidence, err := r.service.Reconcile(context.Background(), p.Ref)
+	if err != nil || evidence["status_matches"] != true || evidence["assignee_matches"] != true || evidence["matches"] != true {
+		t.Fatalf("evidence=%#v err=%v", evidence, err)
+	}
+}
+
+func TestTakeWorkOwnAssignmentDoesNotRequireOptionalScreenField(t *testing.T) {
+	r := newFlowRig(t)
+	r.handoff = false
+	r.takeWork = true
+	r.upstream.assignee = map[string]any{"key": "automation-owner", "name": "automation.name", "displayName": "Synthetic"}
+	p, err := r.service.Plan(context.Background(), "issue.transition", []byte(`{"issue":"APP-1","transition_id":"31"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, derived := p.Payload.Expected["derived_assignee"]; derived {
+		t.Fatalf("unchanged owner should not be resent: %#v", p.Payload.Expected)
+	}
+	r.apply(p)
+	for _, request := range r.requestsSince(0) {
+		if request.method == http.MethodPost && strings.HasSuffix(request.path, "/transitions") && strings.Contains(request.body, "assignee") {
+			t.Fatalf("unchanged owner was sent: %s", request.body)
+		}
+	}
+}
+
+func TestTakeWorkRequiredAssigneeAndPreflightOwnershipChange(t *testing.T) {
+	r := newFlowRig(t)
+	r.handoff = false
+	r.takeWork = true
+	r.upstream.transitionAssignee = &fieldMetadataFixture{Required: true, AllowedValues: []any{map[string]any{"name": "automation.name"}}}
+	r.upstream.assignee = map[string]any{"key": "automation-owner", "name": "automation.name"}
+	p, err := r.service.Plan(context.Background(), "issue.transition", []byte(`{"issue":"APP-1","transition_id":"31"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(p.Payload.Expected["derived_assignee"], map[string]any{"name": "automation.name"}) {
+		t.Fatalf("required assignee was not derived: %#v", p.Payload.Expected)
+	}
+	r.upstream.mu.Lock()
+	r.upstream.assignee = map[string]any{"key": "other", "name": "other.name"}
+	r.upstream.mu.Unlock()
+	_, err = r.service.Apply(context.Background(), p.Ref)
+	requireCode(t, err, "PRECONDITION_FAILED")
+	if recovery := domain.AsError(err).Recovery; recovery == nil || recovery["issue_key"] != "APP-1" || r.writeCount("transition") != 0 {
+		t.Fatalf("missing ownership recovery or unexpected write: %#v", recovery)
+	}
+}
+
+func TestLowReviewRequiresCurrentOwnerAndRejectsCallerAssignee(t *testing.T) {
+	r := newFlowRig(t)
+	r.handoff = false
+	r.risk = "low"
+	r.requireMergeRequestURL = true
+	r.upstream.assignee = map[string]any{"key": "automation-owner", "name": "automation.name"}
+	base := `{"issue":"APP-1","transition_id":"31","merge_request_url":"https://git.example/group/project/-/merge_requests/1"}`
+	if _, err := r.service.Plan(context.Background(), "issue.transition", []byte(base)); err != nil {
+		t.Fatal(err)
+	}
+	withAssignee := `{"issue":"APP-1","transition_id":"31","merge_request_url":"https://git.example/group/project/-/merge_requests/1","fields":{"assignee":{"name":"other.name"}}}`
+	_, err := r.service.Plan(context.Background(), "issue.transition", []byte(withAssignee))
+	requireCode(t, err, "PRECONDITION_FAILED")
+	r.upstream.mu.Lock()
+	r.upstream.assignee = nil
+	r.upstream.mu.Unlock()
+	_, err = r.service.Plan(context.Background(), "issue.transition", []byte(base))
+	requireCode(t, err, "PRECONDITION_FAILED")
+}
+
+func TestTransitionIssueTypeScopeMismatchIsPolicyDenied(t *testing.T) {
+	r := newFlowRig(t)
+	r.handoff = false
+	r.issueTypeIDs = []string{"200"}
+	_, err := r.service.Plan(context.Background(), "issue.transition", []byte(`{"issue":"APP-1","transition_id":"31"}`))
+	requireCode(t, err, "POLICY_DENIED")
 }
 
 type observationReader struct {
@@ -99,6 +210,9 @@ func TestQACommentDifference(t *testing.T) {
 			}
 			if evidence["comment_observation"] != tc.want || !reflect.DeepEqual(evidence["matching_comment_ids"], tc.ids) || evidence["authorship_verified"] != false {
 				t.Fatalf("%#v", evidence)
+			}
+			if evidence["status_matches"] != true || evidence["matches"] != (tc.want == "first_observed") {
+				t.Fatalf("status_matches=%v matches=%v observation=%s", evidence["status_matches"], evidence["matches"], tc.want)
 			}
 			_, unique := evidence["first_observed_comment_id"]
 			if unique != (tc.want == "first_observed") {

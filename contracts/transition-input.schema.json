@@ -29,7 +29,7 @@
       "type": "string",
       "format": "uri",
       "pattern": "^https://[^/@?#\\s]+/([^/?#\\s]+/){2,}merge_requests/[1-9][0-9]*/?$",
-      "description": "GitLab MR web_url obtained by the agent for this issue. Required for a code-review edge, signed with the plan and never sent as a Jira field."
+      "description": "GitLab MR web_url obtained by the agent for this issue. Required for a code-review edge, bound to the plan digest and never sent as a Jira field."
     },
     "handoff": {
       "type": "object",
@@ -98,5 +98,5 @@
     }
   },
   "additionalProperties": false,
-  "description": "Optional QA handoff carries one inline comment in the transition request."
+  "description": "QA handoff carries one comment. The trusted rule determines inline or comment_first dispatch."
 }

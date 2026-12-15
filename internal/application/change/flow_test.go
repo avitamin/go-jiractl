@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -44,6 +45,10 @@ type jiraFlowServer struct {
 	requireSummary      bool
 	description         any
 	principal           string
+	principalName       string
+	assignee            any
+	issueTypeID         string
+	transitionAssignee  *fieldMetadataFixture
 	statusID            string
 	comments            map[string]string
 	nextComment         int
@@ -57,9 +62,14 @@ type jiraFlowServer struct {
 	applyIssueGate      chan struct{}
 }
 
+type fieldMetadataFixture struct {
+	Required      bool
+	AllowedValues []any
+}
+
 func newJiraFlowServer() *jiraFlowServer {
 	return &jiraFlowServer{
-		summary: "old summary", description: "old description", principal: "automation-owner", statusID: "10", comments: map[string]string{}, nextComment: 500,
+		summary: "old summary", description: "old description", principal: "automation-owner", principalName: "automation.name", issueTypeID: "100", statusID: "10", comments: map[string]string{}, nextComment: 500,
 		writes: map[string]int{}, applyIssueGate: make(chan struct{}),
 	}
 }
@@ -80,10 +90,13 @@ func (s *jiraFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		principal := s.principal
 		s.mu.Unlock()
-		writeJSON(w, map[string]any{"key": principal})
+		s.mu.Lock()
+		principalName := s.principalName
+		s.mu.Unlock()
+		writeJSON(w, map[string]any{"key": principal, "name": principalName})
 	case r.Method == http.MethodGet && (r.URL.Path == "/rest/api/2/issue/APP-1" || r.URL.Path == "/rest/api/2/issue/10001"):
 		s.mu.Lock()
-		summary, description, statusID := s.summary, s.description, s.statusID
+		summary, description, statusID, assignee, issueTypeID := s.summary, s.description, s.statusID, s.assignee, s.issueTypeID
 		gate := s.gateApplyIssueReads
 		if gate {
 			s.applyIssueReads++
@@ -98,7 +111,7 @@ func (s *jiraFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"id": "10001", "key": "APP-1", "fields": map[string]any{
 			"project": map[string]any{"id": "200"}, "status": map[string]any{"id": statusID, "name": statusName(statusID)},
-			"description": description, "summary": summary,
+			"issuetype": map[string]any{"id": issueTypeID}, "assignee": assignee, "description": description, "summary": summary,
 		}})
 	case r.Method == http.MethodGet && r.URL.Path == "/rest/api/2/issue/APP-1/editmeta":
 		writeJSON(w, map[string]any{"fields": map[string]any{"summary": map[string]any{"required": true, "schema": map[string]any{"type": "string"}, "operations": []string{"set"}}, "description": map[string]any{
@@ -106,19 +119,27 @@ func (s *jiraFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}}})
 	case r.Method == http.MethodGet && r.URL.Path == "/rest/api/2/issue/APP-1/transitions":
 		s.mu.Lock()
-		requiresSummary := s.requireSummary
+		requiresSummary, transitionAssignee := s.requireSummary, s.transitionAssignee
 		s.mu.Unlock()
 		fields := map[string]any{}
 		if requiresSummary {
 			fields["summary"] = map[string]any{"required": true, "operations": []string{"set"}, "schema": map[string]any{"type": "string"}}
 		}
+		if transitionAssignee != nil {
+			metadata := map[string]any{"required": transitionAssignee.Required, "operations": []string{"set"}, "schema": map[string]any{"type": "user"}}
+			if transitionAssignee.AllowedValues != nil {
+				metadata["allowedValues"] = transitionAssignee.AllowedValues
+			}
+			fields["assignee"] = metadata
+		}
 		writeJSON(w, map[string]any{"transitions": []any{map[string]any{
 			"id": "31", "name": "Deploy", "to": map[string]any{"id": "20", "name": "Deployed"}, "fields": fields,
 		}}})
-	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/rest/api/2/issue/APP-1/comment/"):
-		id := strings.TrimPrefix(r.URL.Path, "/rest/api/2/issue/APP-1/comment/")
+	case r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/rest/api/2/issue/APP-1/comment/") || strings.HasPrefix(r.URL.Path, "/rest/api/2/issue/10001/comment/")):
+		id := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]
 		s.mu.Lock()
 		text, ok := s.comments[id]
+		author := s.principal
 		changeConnection := s.changeConnection
 		s.changeConnection = nil
 		s.mu.Unlock()
@@ -129,7 +150,7 @@ func (s *jiraFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if changeConnection != nil {
 			changeConnection()
 		}
-		writeJSON(w, map[string]any{"id": id, "body": text})
+		writeJSON(w, map[string]any{"id": id, "body": text, "author": map[string]any{"key": author}})
 	case r.Method == http.MethodGet && r.URL.Path == "/rest/api/2/issue/10001/comment":
 		s.mu.Lock()
 		comments := make([]map[string]any, 0, len(s.comments))
@@ -178,6 +199,13 @@ func (s *jiraFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPost && r.URL.Path == "/rest/api/2/issue/10001/transitions":
+		var payload struct {
+			Fields map[string]any `json:"fields"`
+		}
+		if json.Unmarshal(body, &payload) != nil {
+			http.Error(w, `{}`, http.StatusBadRequest)
+			return
+		}
 		s.mu.Lock()
 		if s.rejectTransition {
 			s.mu.Unlock()
@@ -186,6 +214,9 @@ func (s *jiraFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.statusID = "20"
+		if assignee, sent := payload.Fields["assignee"]; sent {
+			s.assignee = assignee
+		}
 		s.writes["transition"]++
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
@@ -227,6 +258,8 @@ type flowRig struct {
 	risk                   string
 	handoff                bool
 	requireMergeRequestURL bool
+	takeWork               bool
+	issueTypeIDs           []string
 	denyRule               bool
 	publicKey              ed25519.PublicKey
 	privateKey             ed25519.PrivateKey
@@ -282,6 +315,13 @@ func newFlowRig(t *testing.T) *flowRig {
 				return changeauth.Rule{
 					Risk: rig.risk, Handoff: operation == "issue.transition" && rig.handoff,
 					RequireMergeRequestURL: operation == "issue.transition" && rig.requireMergeRequestURL,
+					TakeWork:               operation == "issue.transition" && rig.takeWork,
+					IssueTypeIDs: func() []string {
+						if operation == "issue.transition" {
+							return slices.Clone(rig.issueTypeIDs)
+						}
+						return nil
+					}(),
 				}, nil
 			},
 			approve: func(_ context.Context, _ string, message, _ []byte) ([]byte, error) {
@@ -327,7 +367,7 @@ func (r *flowRig) legacyPlan(op, input string) Plan {
 		r.t.Fatal(err)
 	}
 	auth, _ := r.service.authority()
-	client, principal, err := r.service.live(ctx, auth)
+	client, identity, err := r.service.live(ctx, auth)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -335,7 +375,7 @@ func (r *flowRig) legacyPlan(op, input string) Plan {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	p := Plan{Ref: fmt.Sprintf("p_%032x", len(r.requestsSince(0))), Payload: Payload{Version: planV1, Operation: op, Risk: r.risk, ProjectID: "200", BaseURL: r.server.URL, Principal: principal, Profile: "flow", Created: r.now, Expires: r.now.Add(r.ttl), Input: in, Expected: state, Concurrency: "best_effort"}}
+	p := Plan{Ref: fmt.Sprintf("p_%032x", len(r.requestsSince(0))), Payload: Payload{Version: planV1, Operation: op, Risk: r.risk, ProjectID: "200", BaseURL: r.server.URL, Principal: identity.Principal, Profile: "flow", Created: r.now, Expires: r.now.Add(r.ttl), Input: in, Expected: state, Concurrency: "best_effort"}}
 	p.Digest, err = p.hash()
 	if err != nil {
 		r.t.Fatal(err)

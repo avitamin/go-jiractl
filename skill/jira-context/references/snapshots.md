@@ -1,13 +1,18 @@
-# Работа со snapshots
+# Снимки задач
 
-Статус: Proposed; продуктовые команды ещё не реализованы.
+Для воспроизводимого сбора сохраните JQL в файл или передайте список ключей через `--keys-file PATH` вместо `--jql-file PATH`. Ограничьте число задач и выберите нужные поля и секции. Набор `analysis` сам по себе не включает комментарии.
 
-Capture — синхронный детерминированный код. Сохранить query в файл, выбрать минимально нужные fields/sections и явный max-issues. `analysis` не захватывает comments автоматически.
+```bash
+jiractl snapshot create --jql-file PATH --max-issues 100 --preset analysis --sections comments --max-comments-per-issue 1000
+```
 
-Результат содержит run_ref и immutable snapshot_ref. `snapshot resume RUN_REF` продолжает неполный capture; предыдущий immutable partial snapshot не меняется. `snapshot read SNAPSHOT_REF --issue KEY --section description` читает локально без запросов Jira.
+Сохраните обе ссылки. Для продолжения неполного сбора используйте `jiractl snapshot resume RUN_REF`. Ранее полученный снимок останется неизменным. Для локального чтения и сравнения используйте ссылки на сами снимки.
 
-`selection_complete=false, limited_by=user, capture_complete=true` — полный capture намеренно ограниченного scope, не всех совпадений query. `capture_complete=false` обозначается как partial. Capture windows/source.updated — evidence, не гарантия транзакционного point-in-time среза.
+```bash
+jiractl snapshot read SNAPSHOT_REF --issue KEY --section description
+jiractl snapshot diff BEFORE AFTER --fields status,assignee
+```
 
-Сравнение: `snapshot diff BEFORE AFTER --fields status,assignee`. Различия namespaces/projections и неполное membership ограничивают выводы. Отсутствующая задача в partial snapshot — unknown, не deleted.
+При `selection_complete=false`, `limited_by=user` и `capture_complete=true` полностью собрана только выбранная часть выдачи. При `capture_complete=false` перечислите пробелы. Перед сравнением проверьте совместимость источников, состав полей и полноту обеих выборок. Отсутствие задачи в частичном снимке не доказывает её удаление.
 
-Analyst subagents получают только выбранные issue refs/sections и конкретный вопрос. Их краткие выводы должны опираться на issue/field evidence. Чтение полного snapshot каждым агентом увеличивает расход контекста.
+Указывайте ссылку на снимок, ключ задачи, поле или секцию и время наблюдения. Сбор занимает время, поэтому значения разных задач могли быть прочитаны в разные моменты. Перед изменением задачи перечитайте её в Jira.

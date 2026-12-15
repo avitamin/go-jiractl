@@ -16,18 +16,23 @@ const maxChangePlanBytes = 64 << 20
 const maxChangeBytes = 1 << 20
 const maxChangeBaselineBytes = 1 << 20
 const maxChangeReceiptBytes = 16 << 10
+const maxChangeCommentIDBytes = 255
+const maxChangeStepBytes = len("transition_sending")
 const changeRowOverheadBytes = 512
 
 var changeRefPattern = regexp.MustCompile(`^p_[0-9a-f]{32}$`)
+var commentIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,255}$`)
 
 type ChangeRecord struct {
-	Ref      string
-	Profile  string
-	State    string
-	Plan     []byte
-	Approval []byte
-	Baseline []byte
-	Receipt  []byte
+	Ref       string
+	Profile   string
+	State     string
+	Plan      []byte
+	Approval  []byte
+	Baseline  []byte
+	Receipt   []byte
+	CommentID string
+	Step      string
 }
 
 func initializeChanges(db *sql.DB) error {
@@ -38,18 +43,18 @@ func initializeChanges(db *sql.DB) error {
 		plan BLOB NOT NULL CHECK(length(plan) BETWEEN 1 AND 67108864),
 		approval BLOB CHECK(approval IS NULL OR length(approval) BETWEEN 1 AND 1048576),
 		baseline BLOB CHECK(baseline IS NULL OR length(baseline) BETWEEN 1 AND 1048576),
-		receipt BLOB CHECK(receipt IS NULL OR length(receipt) <= 16384)
+		receipt BLOB CHECK(receipt IS NULL OR length(receipt) <= 16384),
+		comment_id TEXT CHECK(comment_id IS NULL OR length(comment_id) BETWEEN 1 AND 255),
+		step TEXT CHECK(step IS NULL OR step IN ('comment_sending','comment_saved','transition_sending','superseded')),
+		workflow_reserve BLOB CHECK(workflow_reserve IS NULL OR length(workflow_reserve) <= 273)
 	)`)
 	if err != nil {
 		return openError("initialize_change_ledger", err)
 	}
-	if err := ensureChangeBaselineColumn(db); err != nil {
-		return err
-	}
-	return nil
+	return ensureChangeWorkflowColumns(db)
 }
 
-func ensureChangeBaselineColumn(db *sql.DB) error {
+func ensureChangeWorkflowColumns(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return openError("initialize_change_ledger", err)
@@ -59,7 +64,7 @@ func ensureChangeBaselineColumn(db *sql.DB) error {
 	if err != nil {
 		return openError("initialize_change_ledger", err)
 	}
-	found := false
+	found := map[string]bool{}
 	for rows.Next() {
 		var cid, notNull, primaryKey int
 		var name, columnType string
@@ -68,7 +73,7 @@ func ensureChangeBaselineColumn(db *sql.DB) error {
 			rows.Close()
 			return openError("initialize_change_ledger", err)
 		}
-		found = found || name == "baseline"
+		found[name] = true
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -77,13 +82,22 @@ func ensureChangeBaselineColumn(db *sql.DB) error {
 	if err := rows.Close(); err != nil {
 		return openError("initialize_change_ledger", err)
 	}
-	if found {
-		return tx.Commit()
+	for _, column := range []struct{ name, ddl string }{
+		{"baseline", `ALTER TABLE change_ledger ADD COLUMN baseline BLOB CHECK(baseline IS NULL OR length(baseline) BETWEEN 1 AND 1048576)`},
+		{"comment_id", `ALTER TABLE change_ledger ADD COLUMN comment_id TEXT CHECK(comment_id IS NULL OR length(comment_id) BETWEEN 1 AND 255)`},
+		{"step", `ALTER TABLE change_ledger ADD COLUMN step TEXT CHECK(step IS NULL OR step IN ('comment_sending','comment_saved','transition_sending','superseded'))`},
+		{"workflow_reserve", `ALTER TABLE change_ledger ADD COLUMN workflow_reserve BLOB CHECK(workflow_reserve IS NULL OR length(workflow_reserve) <= 273)`},
+	} {
+		if !found[column.name] {
+			if _, err := tx.Exec(column.ddl); err != nil {
+				return openError("initialize_change_ledger", err)
+			}
+		}
 	}
-	if _, err := tx.Exec(`ALTER TABLE change_ledger ADD COLUMN baseline BLOB CHECK(baseline IS NULL OR length(baseline) BETWEEN 1 AND 1048576)`); err != nil {
+	if err := tx.Commit(); err != nil {
 		return openError("initialize_change_ledger", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) SaveChange(ctx context.Context, ref, profile string, plan []byte) error {
@@ -135,8 +149,9 @@ func (s *Store) Change(ctx context.Context, ref, profile string) (ChangeRecord, 
 func (s *Store) change(ctx context.Context, ref, profile string) (ChangeRecord, error) {
 	var rec ChangeRecord
 	var approval, baseline, receipt []byte
-	err := s.db.QueryRowContext(ctx, `SELECT ref,profile,state,plan,approval,baseline,receipt FROM change_ledger WHERE ref=? AND profile=?`, ref, profile).
-		Scan(&rec.Ref, &rec.Profile, &rec.State, &rec.Plan, &approval, &baseline, &receipt)
+	var commentID, step sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT ref,profile,state,plan,approval,baseline,receipt,comment_id,step FROM change_ledger WHERE ref=? AND profile=?`, ref, profile).
+		Scan(&rec.Ref, &rec.Profile, &rec.State, &rec.Plan, &approval, &baseline, &receipt, &commentID, &step)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ChangeRecord{}, invalidReference()
 	}
@@ -145,6 +160,8 @@ func (s *Store) change(ctx context.Context, ref, profile string) (ChangeRecord, 
 	}
 	rec.Approval = approval
 	rec.Baseline = baseline
+	rec.CommentID = commentID.String
+	rec.Step = step.String
 	// applying reserves physical space with a zero-filled placeholder, not a
 	// receipt. Keep that implementation detail out of the domain record.
 	if rec.State != "applying" {
@@ -231,16 +248,21 @@ func (s *Store) ReserveChange(ctx context.Context, rec ChangeRecord, baseline []
 		return openError("reserve_change", err)
 	}
 	defer tx.Rollback()
-	var previousReceiptBytes, previousBaselineBytes int64
-	query := `SELECT COALESCE(length(receipt),0),COALESCE(length(baseline),0) FROM change_ledger
+	resumed := rec.Step == "comment_saved" && rec.CommentID != ""
+	if resumed {
+		baseline = rec.Baseline
+	}
+	var previousReceiptBytes, previousBaselineBytes, previousWorkflowBytes, previousStepBytes int64
+	var storedStep, storedCommentID sql.NullString
+	query := `SELECT COALESCE(length(receipt),0),COALESCE(length(baseline),0),COALESCE(length(workflow_reserve),0),COALESCE(length(step),0),step,comment_id FROM change_ledger
 		WHERE ref=? AND profile=? AND state=? AND plan=? AND approval=?`
 	args := []any{rec.Ref, rec.Profile, rec.State, rec.Plan, rec.Approval}
 	if rec.State == "planned" {
-		query = `SELECT COALESCE(length(receipt),0),COALESCE(length(baseline),0) FROM change_ledger
+		query = `SELECT COALESCE(length(receipt),0),COALESCE(length(baseline),0),COALESCE(length(workflow_reserve),0),COALESCE(length(step),0),step,comment_id FROM change_ledger
 			WHERE ref=? AND profile=? AND state='planned' AND plan=? AND approval IS NULL`
 		args = []any{rec.Ref, rec.Profile, rec.Plan}
 	}
-	err = tx.QueryRowContext(ctx, query, args...).Scan(&previousReceiptBytes, &previousBaselineBytes)
+	err = tx.QueryRowContext(ctx, query, args...).Scan(&previousReceiptBytes, &previousBaselineBytes, &previousWorkflowBytes, &previousStepBytes, &storedStep, &storedCommentID)
 	if errors.Is(err, sql.ErrNoRows) {
 		tx.Rollback()
 		return s.reserveChangeConflict(ctx, rec)
@@ -248,21 +270,38 @@ func (s *Store) ReserveChange(ctx context.Context, rec ChangeRecord, baseline []
 	if err != nil {
 		return openError("reserve_change", err)
 	}
+	if storedStep.String != rec.Step || storedCommentID.String != rec.CommentID {
+		return changePrecondition("change_conflict", "change workflow state changed concurrently")
+	}
 	used, err := changeLedgerUsage(ctx, tx)
 	if err != nil {
 		return err
 	}
-	additional := int64(maxChangeReceiptBytes+len(baseline)) - previousReceiptBytes - previousBaselineBytes
+	nextStep := any(nil)
+	workflowReserveBytes := 0
+	if isCommentFirstPlan(rec.Plan) {
+		nextStep = "comment_sending"
+		workflowReserveBytes = maxChangeCommentIDBytes + maxChangeStepBytes - len("comment_sending")
+	}
+	if resumed {
+		nextStep = "comment_saved"
+		workflowReserveBytes = maxChangeStepBytes - len("comment_saved")
+	}
+	stepBytes := 0
+	if value, ok := nextStep.(string); ok {
+		stepBytes = len(value)
+	}
+	additional := int64(maxChangeReceiptBytes+len(baseline)+workflowReserveBytes+stepBytes) - previousReceiptBytes - previousBaselineBytes - previousWorkflowBytes - previousStepBytes
 	if additional > 0 && !fitsQuota(s.quota, used, additional) {
 		return changeQuotaError()
 	}
-	update := `UPDATE change_ledger SET state='applying',receipt=zeroblob(?),baseline=?
-		WHERE ref=? AND profile=? AND state=? AND plan=? AND approval=?`
-	updateArgs := []any{maxChangeReceiptBytes, nullableBytes(baseline), rec.Ref, rec.Profile, rec.State, rec.Plan, rec.Approval}
+	update := `UPDATE change_ledger SET state='applying',receipt=zeroblob(?),baseline=?,step=?,workflow_reserve=zeroblob(?)
+		WHERE ref=? AND profile=? AND state=? AND plan=? AND approval=? AND step IS ? AND comment_id IS ?`
+	updateArgs := []any{maxChangeReceiptBytes, nullableBytes(baseline), nextStep, workflowReserveBytes, rec.Ref, rec.Profile, rec.State, rec.Plan, rec.Approval, nullableString(rec.Step), nullableString(rec.CommentID)}
 	if rec.State == "planned" {
-		update = `UPDATE change_ledger SET state='applying',receipt=zeroblob(?),baseline=?
-			WHERE ref=? AND profile=? AND state='planned' AND plan=? AND approval IS NULL`
-		updateArgs = []any{maxChangeReceiptBytes, nullableBytes(baseline), rec.Ref, rec.Profile, rec.Plan}
+		update = `UPDATE change_ledger SET state='applying',receipt=zeroblob(?),baseline=?,step=?,workflow_reserve=zeroblob(?)
+			WHERE ref=? AND profile=? AND state='planned' AND plan=? AND approval IS NULL AND step IS ? AND comment_id IS ?`
+		updateArgs = []any{maxChangeReceiptBytes, nullableBytes(baseline), nextStep, workflowReserveBytes, rec.Ref, rec.Profile, rec.Plan, nullableString(rec.Step), nullableString(rec.CommentID)}
 	}
 	result, err := tx.ExecContext(ctx, update, updateArgs...)
 	if err != nil {
@@ -290,6 +329,11 @@ type changePlanReservation struct {
 	} `json:"payload"`
 }
 
+func isCommentFirstPlan(plan []byte) bool {
+	var p changePlanReservation
+	return json.Unmarshal(plan, &p) == nil && p.Payload.Version == "jiractl.plan.v3" && p.Payload.Risk == "medium" && p.Payload.Operation == "issue.transition"
+}
+
 func eligibleChangeReservation(rec ChangeRecord) bool {
 	var plan changePlanReservation
 	if err := json.Unmarshal(rec.Plan, &plan); err != nil {
@@ -304,7 +348,7 @@ func eligibleChangeReservation(rec ChangeRecord) bool {
 	case "planned":
 		return len(rec.Approval) == 0 && plan.Payload.Version == "jiractl.plan.v2" && plan.Payload.Risk == "low" && !protected
 	case "approved":
-		if len(rec.Approval) == 0 || (plan.Payload.Version != "jiractl.plan.v1" && plan.Payload.Version != "jiractl.plan.v2") {
+		if len(rec.Approval) == 0 || (plan.Payload.Version != "jiractl.plan.v1" && plan.Payload.Version != "jiractl.plan.v2" && plan.Payload.Version != "jiractl.plan.v3") {
 			return false
 		}
 		if plan.Payload.Version == "jiractl.plan.v2" && plan.Payload.Risk == "low" {
@@ -312,6 +356,9 @@ func eligibleChangeReservation(rec ChangeRecord) bool {
 		}
 		if plan.Payload.Version == "jiractl.plan.v1" && plan.Payload.Risk == "low" && protected {
 			return false
+		}
+		if plan.Payload.Version == "jiractl.plan.v3" {
+			return plan.Payload.Risk == "medium" && plan.Payload.Operation == "issue.transition" && (rec.Step == "" && rec.CommentID == "" || rec.Step == "comment_saved" && rec.CommentID != "")
 		}
 		return plan.Payload.Risk == "low" || plan.Payload.Risk == "medium"
 	default:
@@ -321,6 +368,13 @@ func eligibleChangeReservation(rec ChangeRecord) bool {
 
 func nullableBytes(value []byte) any {
 	if len(value) == 0 {
+		return nil
+	}
+	return value
+}
+
+func nullableString(value string) any {
+	if value == "" {
 		return nil
 	}
 	return value
@@ -342,6 +396,145 @@ func (s *Store) reserveChangeConflict(ctx context.Context, rec ChangeRecord) err
 	return claimedChangeError(stored.State)
 }
 
+// RecordComment durably records the ID returned by Jira before a transition may
+// be claimed. The exact stored plan and approval are part of the CAS boundary.
+func (s *Store) RecordComment(ctx context.Context, rec ChangeRecord, commentID string) error {
+	if !validChangeIdentity(rec.Ref, rec.Profile) || !commentIDPattern.MatchString(commentID) {
+		return invalidReference()
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE change_ledger SET comment_id=?,step='comment_saved',workflow_reserve=zeroblob(?)
+		WHERE ref=? AND profile=? AND state='applying' AND step='comment_sending'
+		AND plan=? AND approval=? AND comment_id IS NULL`, commentID, maxChangeStepBytes-len("comment_saved"), rec.Ref, rec.Profile, rec.Plan, rec.Approval)
+	if err != nil {
+		return openError("record_change_comment", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return openError("record_change_comment", err)
+	} else if changed == 1 {
+		return nil
+	}
+	return workflowStepConflict(ctx, s, rec.Ref, rec.Profile)
+}
+
+// ClaimTransition grants exactly one caller permission to send the transition
+// after the comment has been durably recorded and verified.
+func (s *Store) ClaimTransition(ctx context.Context, rec ChangeRecord) error {
+	if !validChangeIdentity(rec.Ref, rec.Profile) {
+		return invalidReference()
+	}
+	if !commentIDPattern.MatchString(rec.CommentID) {
+		return workflowStepConflict(ctx, s, rec.Ref, rec.Profile)
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE change_ledger SET step='transition_sending',workflow_reserve=NULL
+		WHERE ref=? AND profile=? AND state='applying' AND step='comment_saved'
+		AND plan=? AND approval=? AND comment_id=?`, rec.Ref, rec.Profile, rec.Plan, rec.Approval, rec.CommentID)
+	if err != nil {
+		return openError("claim_change_transition", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return openError("claim_change_transition", err)
+	} else if changed == 1 {
+		return nil
+	}
+	return workflowStepConflict(ctx, s, rec.Ref, rec.Profile)
+}
+
+// ReleaseUnsentTransition releases only a local claim for which the caller has
+// not attempted the Jira request. Once SendChange is called, this method must
+// not be used because the remote outcome may be unknown.
+func (s *Store) ReleaseUnsentTransition(ctx context.Context, rec ChangeRecord) error {
+	if !validChangeIdentity(rec.Ref, rec.Profile) {
+		return invalidReference()
+	}
+	if !commentIDPattern.MatchString(rec.CommentID) {
+		return workflowStepConflict(ctx, s, rec.Ref, rec.Profile)
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE change_ledger SET step='comment_saved',workflow_reserve=zeroblob(?)
+		WHERE ref=? AND profile=? AND state='applying' AND step='transition_sending'
+		AND plan=? AND approval=? AND comment_id=?`, maxChangeStepBytes-len("comment_saved"), rec.Ref, rec.Profile, rec.Plan, rec.Approval, rec.CommentID)
+	if err != nil {
+		return openError("release_change_transition", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return openError("release_change_transition", err)
+	} else if changed == 1 {
+		return nil
+	}
+	return workflowStepConflict(ctx, s, rec.Ref, rec.Profile)
+}
+
+func workflowStepConflict(ctx context.Context, s *Store, ref, profile string) error {
+	rec, err := s.change(ctx, ref, profile)
+	if err != nil {
+		return err
+	}
+	failure := domain.Failure("PRECONDITION_FAILED", "change workflow step changed concurrently", 7)
+	failure.Details = map[string]any{"reason": "workflow_step_conflict", "state": rec.State, "step": rec.Step}
+	return failure
+}
+
+// ResumeChange creates a new unsigned plan that reuses only a comment already
+// recorded by this ledger. It also supports chains where a resumed plan expires
+// before it is approved or reserved.
+func (s *Store) ResumeChange(ctx context.Context, old ChangeRecord, ref string, plan []byte) error {
+	if !validChangeIdentity(old.Ref, old.Profile) || !validChangeIdentity(ref, old.Profile) || old.Ref == ref ||
+		len(plan) == 0 || len(plan) > maxChangePlanBytes || !isCommentFirstPlan(plan) ||
+		old.Step != "comment_saved" || !commentIDPattern.MatchString(old.CommentID) || len(old.Baseline) > maxChangeBaselineBytes ||
+		(old.State != "applying" && old.State != "planned" && old.State != "approved") {
+		return changePrecondition("resume_ineligible", "only a verified comment-first workflow can be resumed")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return openError("resume_change", err)
+	}
+	defer tx.Rollback()
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM change_ledger WHERE ref=?`, ref).Scan(&exists); err != nil {
+		return openError("resume_change", err)
+	}
+	if exists != 0 {
+		return changePrecondition("duplicate_ref", "change reference already exists")
+	}
+	query := `UPDATE change_ledger SET state='failed',step='superseded',receipt=NULL,workflow_reserve=NULL
+		WHERE ref=? AND profile=? AND state=? AND plan=? AND step='comment_saved' AND comment_id=?`
+	args := []any{old.Ref, old.Profile, old.State, old.Plan, old.CommentID}
+	if old.State == "approved" || old.State == "applying" {
+		query += ` AND approval=?`
+		args = append(args, old.Approval)
+	} else {
+		query += ` AND approval IS NULL`
+	}
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return openError("resume_change", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return openError("resume_change", err)
+	} else if changed != 1 {
+		return changePrecondition("change_conflict", "change workflow state changed concurrently")
+	}
+	used, err := changeLedgerUsage(ctx, tx)
+	if err != nil {
+		return err
+	}
+	additional := int64(changeRowOverheadBytes + len(plan) + len(old.Baseline) + len(old.CommentID) + len("comment_saved"))
+	if !fitsQuota(s.quota, used, additional) {
+		return changeQuotaError()
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO change_ledger(ref,profile,state,plan,baseline,comment_id,step)
+		VALUES(?,?,'planned',?,?,?,'comment_saved')`, ref, old.Profile, plan, nullableBytes(old.Baseline), old.CommentID)
+	if err != nil {
+		if isConstraintError(err) {
+			return changePrecondition("duplicate_ref", "change reference already exists")
+		}
+		return openError("resume_change", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return openError("resume_change", err)
+	}
+	return nil
+}
+
 func (s *Store) FinishChange(ctx context.Context, ref, profile, state string, receipt []byte) error {
 	if !validChangeIdentity(ref, profile) {
 		return invalidReference()
@@ -352,7 +545,7 @@ func (s *Store) FinishChange(ctx context.Context, ref, profile, state string, re
 	if len(receipt) > maxChangeReceiptBytes {
 		return changePrecondition("receipt_size", "change receipt must contain at most 16 KiB")
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE change_ledger SET state=?,receipt=? WHERE ref=? AND profile=? AND state='applying'`, state, receipt, ref, profile)
+	result, err := s.db.ExecContext(ctx, `UPDATE change_ledger SET state=?,receipt=?,workflow_reserve=NULL WHERE ref=? AND profile=? AND state='applying'`, state, receipt, ref, profile)
 	if err != nil {
 		return openError("finish_change", err)
 	}
@@ -380,7 +573,7 @@ func changePrecondition(reason, message string) error {
 
 func changeLedgerUsage(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var used int64
-	err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(length(plan)+COALESCE(length(approval),0)+COALESCE(length(baseline),0)+COALESCE(length(receipt),0)+?),0)
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(length(plan)+COALESCE(length(approval),0)+COALESCE(length(baseline),0)+COALESCE(length(receipt),0)+COALESCE(length(comment_id),0)+COALESCE(length(step),0)+COALESCE(length(workflow_reserve),0)+?),0)
 		FROM change_ledger`, changeRowOverheadBytes).Scan(&used)
 	if err != nil || used < 0 {
 		return 0, openError("check_change_quota", err)

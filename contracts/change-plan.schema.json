@@ -33,10 +33,16 @@
         "concurrency_guarantee"
       ],
       "properties": {
+        "steps": {"type":"array","items":{"type":"string"}},
+        "resume": {
+          "type":"object", "additionalProperties":false, "required":["plan_ref","comment_id"],
+          "properties":{"plan_ref":{"type":"string","pattern":"^p_[0-9a-f]{32}$"},"comment_id":{"type":"string","minLength":1}}
+        },
         "schema_version": {
           "enum": [
             "jiractl.plan.v1",
-            "jiractl.plan.v2"
+            "jiractl.plan.v2",
+            "jiractl.plan.v3"
           ]
         },
         "operation": {
@@ -120,9 +126,12 @@
                   "medium"
                 ]
               },
+              "handoff_mode": {"const":"comment_first"},
               "handoff": {
                 "type": "boolean"
               },
+              "take_work": { "type": "boolean" },
+              "issue_type_ids": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1, "uniqueItems": true },
               "require_merge_request_url": {
                 "type": "boolean"
               }
@@ -132,10 +141,34 @@
         }
       },
       "additionalProperties": false,
+      "allOf": [{
+        "if": {"properties":{"schema_version":{"const":"jiractl.plan.v3"}}},
+        "then": {
+          "required":["steps","rules"],
+          "properties":{
+            "operation":{"const":"issue.transition"}, "risk":{"const":"medium"},
+            "input":{"required":["handoff"]},
+            "rules":{
+              "minItems":2,"maxItems":2,
+              "prefixItems":[
+                {"required":["handoff_mode"],"properties":{"operation":{"const":"issue.transition"},"handoff":{"const":true},"risk":{"const":"medium"}}},
+                {"not":{"required":["handoff_mode"]},"properties":{"operation":{"const":"comment.add"}}}
+              ]
+            }
+          },
+          "if":{"required":["resume"]},
+          "then":{"properties":{"steps":{"const":["issue.transition"]}}},
+          "else":{"properties":{"steps":{"const":["comment.add","issue.transition"]}}}
+        },
+        "else":{
+          "not":{"anyOf":[{"required":["steps"]},{"required":["resume"]}]},
+          "properties":{"rules":{"items":{"not":{"required":["handoff_mode"]}}}}
+        }
+      }],
       "if": {
         "properties": {
           "schema_version": {
-            "const": "jiractl.plan.v2"
+            "enum": ["jiractl.plan.v2","jiractl.plan.v3"]
           }
         }
       },

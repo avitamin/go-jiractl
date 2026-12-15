@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +71,7 @@ require_merge_request_url = true
 
 func TestLoadSiteAndExactRules(t *testing.T) {
 	public, _, _ := ed25519.GenerateKey(rand.Reader)
-	policy := completePolicy(t, public) + reviewPolicyRule
+	policy := completePolicy(t, public) + strings.Replace(reviewPolicyRule, `risk = "medium"`, `risk = "low"`, 1) + "issue_type_ids = [\"20\",\"10\"]\n"
 	ca := testCAPEM(t)
 	p, err := load(policyPath, fakeLoader{
 		files:  map[string][]byte{policyPath: []byte(policy)},
@@ -97,15 +98,15 @@ func TestLoadSiteAndExactRules(t *testing.T) {
 	}
 
 	low, err := site.Rule("10001", "comment.add", "", "", "")
-	if err != nil || low != (Rule{Risk: "low"}) {
+	if err != nil || !reflect.DeepEqual(low, Rule{Risk: "low"}) {
 		t.Fatalf("unexpected low rule: %#v, %v", low, err)
 	}
 	medium, err := site.Rule("10001", "issue.transition", "1", "31", "2")
-	if err != nil || medium != (Rule{Risk: "medium", Handoff: true}) {
+	if err != nil || !reflect.DeepEqual(medium, Rule{Risk: "medium", Handoff: true}) {
 		t.Fatalf("unexpected transition rule: %#v, %v", medium, err)
 	}
 	review, err := site.Rule("10001", "issue.transition", "2", "42", "3")
-	if err != nil || review != (Rule{Risk: "medium", RequireMergeRequestURL: true}) {
+	if err != nil || !reflect.DeepEqual(review, Rule{Risk: "low", RequireMergeRequestURL: true, IssueTypeIDs: []string{"10", "20"}}) {
 		t.Fatalf("unexpected code review rule: %#v, %v", review, err)
 	}
 	for _, mismatch := range [][3]string{{"9", "31", "2"}, {"1", "99", "2"}, {"1", "31", "9"}} {
@@ -114,6 +115,44 @@ func TestLoadSiteAndExactRules(t *testing.T) {
 	}
 	_, err = p.Site("https://jira.example.test/other")
 	assertDenied(t, err)
+}
+
+func TestCommentFirstHandoffPolicy(t *testing.T) {
+	public, _, _ := ed25519.GenerateKey(rand.Reader)
+	base := completePolicy(t, public)
+	commentFirst := strings.Replace(base, "handoff = true", "handoff = true\nhandoff_mode = \"comment_first\"", 1)
+	p, err := load(policyPath, fakeLoader{files: map[string][]byte{policyPath: []byte(commentFirst)}, system: testCAPEM(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, _ := p.Site("https://jira.example.test/context")
+	rule, err := site.Rule("10001", "issue.transition", "1", "31", "2")
+	if err != nil || rule.HandoffMode != "comment_first" {
+		t.Fatalf("rule = %#v, err = %v", rule, err)
+	}
+
+	inline := strings.Replace(base, "handoff = true", "handoff = true\nhandoff_mode = \"inline\"", 1)
+	p, err = load(policyPath, fakeLoader{files: map[string][]byte{policyPath: []byte(inline)}, system: testCAPEM(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, _ = p.Site("https://jira.example.test/context")
+	rule, _ = site.Rule("10001", "issue.transition", "1", "31", "2")
+	if rule.HandoffMode != "" {
+		t.Fatalf("inline mode was not normalized: %#v", rule)
+	}
+
+	for name, raw := range map[string]string{
+		"unknown mode":               strings.Replace(base, "handoff = true", "handoff = true\nhandoff_mode = \"later\"", 1),
+		"low risk":                   strings.Replace(commentFirst, "risk = \"medium\"\nhandoff = true", "risk = \"low\"\nhandoff = true", 1),
+		"not handoff":                strings.Replace(commentFirst, "handoff = true", "handoff = false", 1),
+		"missing comment permission": strings.Replace(commentFirst, "[[sites.projects.rules]]\noperation = \"comment.add\"\nrisk = \"low\"\n", "", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(policyPath, fakeLoader{files: map[string][]byte{policyPath: []byte(raw)}, system: testCAPEM(t)})
+			assertDenied(t, err)
+		})
+	}
 }
 
 func TestSiteURLTrailingSlashAndCanonicalDuplicate(t *testing.T) {
@@ -166,8 +205,11 @@ func TestLoadCustomCAAndRejectsUnsafeOrAmbiguousPolicy(t *testing.T) {
 	}
 
 	tests := map[string]string{
-		"unsigned review":            base + strings.Replace(reviewPolicyRule, `risk = "medium"`, `risk = "low"`, 1),
+
 		"MR rule outside transition": strings.Replace(base, `operation = "issue.update"`, "operation = \"issue.update\"\nrequire_merge_request_url = true", 1),
+		"empty scope":                base + reviewPolicyRule + "issue_type_ids = []",
+		"duplicate scope":            base + reviewPolicyRule + `issue_type_ids = ["10","10"]`,
+		"start and review":           base + reviewPolicyRule + "take_work = true",
 		"unknown field":              strings.Replace(base, "version = 1", "version = 1\nunknown = true", 1),
 		"zero plan lifetime":         strings.Replace(base, "version = 1", "version = 1\nplan_ttl_seconds = 0", 1),
 		"overflow lifetime":          strings.Replace(base, "version = 1", "version = 1\nplan_ttl_seconds = 9223372036854775807", 1),

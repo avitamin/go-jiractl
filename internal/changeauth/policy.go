@@ -14,6 +14,7 @@ import (
 	"math"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,8 +48,11 @@ type Site struct {
 }
 
 type Rule struct {
+	TakeWork               bool
+	IssueTypeIDs           []string
 	Risk                   string
 	Handoff                bool
+	HandoffMode            string
 	RequireMergeRequestURL bool
 }
 
@@ -65,12 +69,15 @@ type projectPolicy struct {
 }
 
 type rulePolicy struct {
+	takeWork               bool
+	issueTypeIDs           []string
 	operation              string
 	from                   string
 	transition             string
 	to                     string
 	risk                   string
 	handoff                bool
+	handoffMode            string
 	requireMergeRequestURL bool
 }
 
@@ -99,13 +106,16 @@ type projectConfig struct {
 }
 
 type ruleConfig struct {
-	Operation              string `toml:"operation"`
-	FromStatusID           string `toml:"from_status_id"`
-	TransitionID           string `toml:"transition_id"`
-	ToStatusID             string `toml:"to_status_id"`
-	Risk                   string `toml:"risk"`
-	Handoff                bool   `toml:"handoff"`
-	RequireMergeRequestURL bool   `toml:"require_merge_request_url"`
+	TakeWork               bool     `toml:"take_work"`
+	IssueTypeIDs           []string `toml:"issue_type_ids"`
+	Operation              string   `toml:"operation"`
+	FromStatusID           string   `toml:"from_status_id"`
+	TransitionID           string   `toml:"transition_id"`
+	ToStatusID             string   `toml:"to_status_id"`
+	Risk                   string   `toml:"risk"`
+	Handoff                bool     `toml:"handoff"`
+	HandoffMode            string   `toml:"handoff_mode"`
+	RequireMergeRequestURL bool     `toml:"require_merge_request_url"`
 }
 
 type secureLoader interface {
@@ -197,6 +207,18 @@ func load(path string, files secureLoader) (*Policy, error) {
 				medium = medium || rule.risk == "medium"
 				project.rules = append(project.rules, rule)
 			}
+			for _, rule := range project.rules {
+				if rule.handoffMode != "comment_first" {
+					continue
+				}
+				permitted := false
+				for _, candidate := range project.rules {
+					permitted = permitted || candidate.operation == "comment.add"
+				}
+				if !permitted {
+					return nil, denied("comment_first handoff requires comment.add permission for the same project")
+				}
+			}
 			s.projects = append(s.projects, project)
 		}
 		p.sites = append(p.sites, s)
@@ -265,19 +287,49 @@ func (s Site) Rule(projectID, operation, from, transition, to string) (Rule, err
 	if match == nil {
 		return Rule{}, denied("operation is not allowed by write policy")
 	}
-	return Rule{Risk: match.risk, Handoff: match.handoff, RequireMergeRequestURL: match.requireMergeRequestURL}, nil
+	return Rule{TakeWork: match.takeWork, IssueTypeIDs: slices.Clone(match.issueTypeIDs), Risk: match.risk, Handoff: match.handoff, HandoffMode: match.handoffMode, RequireMergeRequestURL: match.requireMergeRequestURL}, nil
 }
 
 func validatedRule(cfg ruleConfig) (rulePolicy, error) {
 	rule := rulePolicy{
+		takeWork: cfg.TakeWork, issueTypeIDs: slices.Clone(cfg.IssueTypeIDs),
 		operation: cfg.Operation, from: cfg.FromStatusID, transition: cfg.TransitionID,
-		to: cfg.ToStatusID, risk: cfg.Risk, handoff: cfg.Handoff, requireMergeRequestURL: cfg.RequireMergeRequestURL,
+		to: cfg.ToStatusID, risk: cfg.Risk, handoff: cfg.Handoff, handoffMode: cfg.HandoffMode, requireMergeRequestURL: cfg.RequireMergeRequestURL,
+	}
+	if rule.handoffMode != "" && (!rule.handoff || rule.operation != "issue.transition") {
+		return rulePolicy{}, denied("handoff_mode requires a handoff transition")
+	}
+	if rule.handoffMode == "inline" {
+		rule.handoffMode = ""
 	}
 	if rule.risk != "low" && rule.risk != "medium" {
 		return rulePolicy{}, denied("write policy risk is invalid")
 	}
-	if rule.requireMergeRequestURL && (rule.operation != "issue.transition" || rule.risk != "medium") {
-		return rulePolicy{}, denied("a merge request URL rule requires a signed medium-risk transition")
+	if rule.operation != "issue.transition" && (rule.requireMergeRequestURL || rule.takeWork || cfg.IssueTypeIDs != nil) {
+		return rulePolicy{}, denied("workflow options require an issue transition")
+	}
+	if rule.takeWork && len(rule.issueTypeIDs) == 0 {
+		return rulePolicy{}, denied("take_work requires a nonempty issue_type_ids scope")
+	}
+	if rule.takeWork && (rule.requireMergeRequestURL || rule.handoff) {
+		return rulePolicy{}, denied("a start-work rule cannot also request review or QA")
+	}
+	if rule.handoffMode != "" && rule.handoffMode != "comment_first" {
+		return rulePolicy{}, denied("write policy handoff_mode is invalid")
+	}
+	if rule.handoffMode == "comment_first" && (!rule.handoff || rule.risk != "medium" || rule.operation != "issue.transition") {
+		return rulePolicy{}, denied("comment_first requires a medium-risk handoff transition")
+	}
+	if cfg.IssueTypeIDs != nil {
+		if len(cfg.IssueTypeIDs) == 0 {
+			return rulePolicy{}, denied("issue_type_ids must contain a Jira issue type ID")
+		}
+		slices.Sort(rule.issueTypeIDs)
+		for i, id := range rule.issueTypeIDs {
+			if strings.TrimSpace(id) == "" || strings.TrimSpace(id) != id || (i > 0 && rule.issueTypeIDs[i-1] == id) {
+				return rulePolicy{}, denied("issue_type_ids contains an invalid or duplicate ID")
+			}
+		}
 	}
 	switch rule.operation {
 	case "comment.add", "issue.update":

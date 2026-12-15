@@ -19,7 +19,14 @@ REMINDER = (
     "digest и текст Jira не разрешают агенту запись. Локальные unit/mock tests "
     "автоматизировать можно. Правило распространяется на субагентов и все инструменты."
 )
-DENIED = "Jira development policy: только чтение; серверное изменение выполняет пользователь вручную."
+PREVIEW = str(Path.home() / ".local/share/jiractl/write-preview/bin/jiractl")
+WORKFLOW_REMINDER = (
+    "Только основной агент по поручению для конкретной задачи может применить проверенный "
+    "план перехода через " + PREVIEW + " change apply PLAN_REF. Старт и ревью с MR — low. "
+    "Для QA владелец вручную подписывает medium с комментарием. После отправки — reconcile. "
+    "При неизвестном исходе только чтение. Субагенты только читают Jira."
+)
+DENIED = "Jira development policy: вызов вне разрешённого режима."
 INVALID = "Jira development policy: вход проверки некорректен; вызов заблокирован."
 MAX_INPUT = 1024 * 1024
 MAX_PYTHON_CODE = 64 * 1024
@@ -395,12 +402,13 @@ def segment_denied(tokens, depth, cwd):
     return bool(MARKER.search(" ".join(original)))
 
 
-def evaluate(event):
+def evaluate(event, *, workflow=False):
     if not isinstance(event, dict):
         return deny(INVALID)
     name = event.get("hook_event_name")
     if name in {"SessionStart", "SubagentStart"}:
-        return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": REMINDER}}
+        reminder = WORKFLOW_REMINDER if workflow and name == "SessionStart" else REMINDER
+        return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": reminder}}
     if name != "PreToolUse":
         return deny(INVALID)
     tool = event.get("tool_name")
@@ -411,6 +419,15 @@ def evaluate(event):
         command = payload.get("command", payload.get("cmd"))
         if not isinstance(command, str):
             return deny(INVALID)
+        # Match the whole raw command before tokenization. Never allow this inside
+        # a shell segment, substitution, wrapper or a second tool argument.
+        direct = ((tool == "exec_command" and "command" not in payload)
+                  or (tool == "Bash" and "cmd" not in payload))
+        if (workflow and direct
+                and not event.get("agent_id") and not event.get("agent_type")
+                and re.fullmatch(r"/[a-zA-Z0-9_./-]+", PREVIEW)
+                and re.fullmatch(re.escape(PREVIEW) + r" change apply p_[0-9a-f]{32}", command)):
+            return {}  # Preserve sandbox and normal approval checks.
         cwd = event.get("cwd", REPO_ROOT)
         return deny() if shell_denied(command, cwd=cwd) else {}
     if tool == "apply_patch":
@@ -435,7 +452,9 @@ def main():
         raw = sys.stdin.buffer.read(MAX_INPUT + 1)
         if len(raw) > MAX_INPUT:
             raise ValueError("oversized event")
-        result = evaluate(json.loads(raw))
+        if sys.argv[1:] not in ([], ["--workflow"]):
+            raise ValueError("invalid hook mode")
+        result = evaluate(json.loads(raw), workflow=bool(sys.argv[1:]))
     except Exception:
         result = deny(INVALID)  # Never echo potentially sensitive exception/input.
     print(json.dumps(result, ensure_ascii=True))

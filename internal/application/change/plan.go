@@ -21,15 +21,25 @@ import (
 
 const planV1 = "jiractl.plan.v1"
 const planV2 = "jiractl.plan.v2"
+const planV3 = "jiractl.plan.v3"
+const commentFirst = "comment_first"
+
+type continuation struct {
+	Ref       string `json:"plan_ref"`
+	CommentID string `json:"comment_id"`
+}
 
 type policyRule struct {
-	Operation  string `json:"operation"`
-	From       string `json:"from_status_id"`
-	Transition string `json:"transition_id"`
-	To         string `json:"to_status_id"`
-	Risk       string `json:"risk"`
-	Handoff    bool   `json:"handoff"`
-	RequireMR  bool   `json:"require_merge_request_url"`
+	HandoffMode string   `json:"handoff_mode,omitempty"`
+	Operation   string   `json:"operation"`
+	From        string   `json:"from_status_id"`
+	Transition  string   `json:"transition_id"`
+	To          string   `json:"to_status_id"`
+	Risk        string   `json:"risk"`
+	Handoff     bool     `json:"handoff"`
+	RequireMR   bool     `json:"require_merge_request_url"`
+	TakeWork    bool     `json:"take_work,omitempty"`
+	IssueTypes  []string `json:"issue_type_ids,omitempty"`
 }
 
 const MaxInput = 1 << 20
@@ -41,6 +51,8 @@ type Plan struct {
 }
 
 type Payload struct {
+	Steps       []string       `json:"steps,omitempty"`
+	Resume      *continuation  `json:"resume,omitempty"`
 	Version     string         `json:"schema_version"`
 	Operation   string         `json:"operation"`
 	Risk        string         `json:"risk"`
@@ -300,6 +312,30 @@ func writeReviewLines(b *strings.Builder, prefix, text string) {
 	}
 }
 
+// ownershipSummary describes the side effect even for low plans without a TTY.
+func (p Plan) ownershipSummary() string {
+	state := p.Payload.Expected
+	owner, tracked := state["assignee_after"].(map[string]any)
+	if !tracked {
+		return ""
+	}
+	name := str(owner, "name")
+	if name == "" {
+		name = str(owner, "key")
+	}
+	if state["assignee_before"] == nil {
+		return fmt.Sprintf("Assign unassigned issue to current Jira user %q", name)
+	}
+	return fmt.Sprintf("Keep current Jira user %q as assignee", name)
+}
+
+func (p Plan) commentWarning() string {
+	if p.Payload.Version != planV3 && p.handoffComment() != nil && p.Payload.Expected["comment_add_listed_on_screen"] != true {
+		return "Transition metadata does not list the comment field. Jira may change status without saving the comment."
+	}
+	return ""
+}
+
 func (p Plan) preview() ([]byte, error) {
 	// Quote all untrusted strings, including terminal escape and bidi controls.
 	// Signed text and metadata are shown in full, independently of stdout budget.
@@ -334,6 +370,9 @@ func (p Plan) preview() ([]byte, error) {
 		writeCommentPreview(&b, p.Payload.Input)
 	case "issue.transition":
 		state := p.Payload.Expected
+		if summary := p.ownershipSummary(); summary != "" {
+			b.WriteString(summary + "\n")
+		}
 		fmt.Fprintf(&b, "From %q (%q) via %q (%q) to %q (%q)\n",
 			str(state, "from_status_name"), str(state, "from_status_id"), str(state, "transition_name"),
 			str(p.Payload.Input, "transition_id"), str(state, "to_status_name"), str(state, "to_status_id"))
@@ -351,9 +390,19 @@ func (p Plan) preview() ([]byte, error) {
 			fmt.Fprintf(&b, "GitLab merge request reported by agent: %q\n", mr)
 		}
 		if handoff, ok := p.Payload.Input["handoff"].(map[string]any); ok {
+			if p.Payload.Version == planV3 {
+				if r := p.Payload.Resume; r != nil {
+					fmt.Fprintf(&b, "comment_first: reuse verified comment %q from %q. Only the transition will be sent.\n", r.CommentID, r.Ref)
+				} else {
+					b.WriteString("comment_first: publish and verify the comment, then send the transition separately. The comment can remain if the transition fails.\n")
+				}
+			}
 			fmt.Fprintf(&b, "Deployment reported by agent: environment %q, version %q, URL %q\n",
 				str(handoff, "environment"), str(handoff, "version"), str(handoff, "deployment_url"))
 			if comment, ok := handoff["comment"].(map[string]any); ok {
+				if warning := p.commentWarning(); warning != "" {
+					b.WriteString("WARNING: " + warning + "\n")
+				}
 				writeCommentPreview(&b, comment)
 			} else {
 				fmt.Fprintf(&b, "Published Jira comment %q checked by jiractl:\n", str(state, "comment_id"))

@@ -69,6 +69,10 @@ type issueObservation struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
 		} `json:"status"`
+		IssueType struct {
+			ID string `json:"id"`
+		} `json:"issuetype"`
+		Assignee    json.RawMessage `json:"assignee"`
 		Summary     json.RawMessage `json:"summary"`
 		Description json.RawMessage `json:"description"`
 	} `json:"fields"`
@@ -133,8 +137,12 @@ type transitionMetadata struct {
 }
 
 type jiraComment struct {
-	ID         string         `json:"id"`
-	Body       string         `json:"body"`
+	ID     string `json:"id"`
+	Body   string `json:"body"`
+	Author struct {
+		Key  string `json:"key"`
+		Name string `json:"name"`
+	} `json:"author"`
 	Visibility map[string]any `json:"visibility"`
 }
 
@@ -190,7 +198,7 @@ func (c *Client) Observe(ctx context.Context, op string, input map[string]any) (
 			requestedFields = append(requestedFields, field)
 		}
 	case "issue.transition":
-		requestedFields = append(requestedFields, "status")
+		requestedFields = append(requestedFields, "status", "issuetype", "assignee")
 		for _, field := range protectedFieldNames(transitionFields) {
 			requestedFields = append(requestedFields, field)
 		}
@@ -261,8 +269,32 @@ func (c *Client) Observe(ctx context.Context, op string, input map[string]any) (
 		if current.Fields.Status.ID == "" || current.Fields.Status.Name == "" || selected == nil || selected.To.ID == "" || selected.To.Name == "" || selected.Name == "" || selected.Fields == nil {
 			return nil, domain.Failure("PRECONDITION_FAILED", "transition is unavailable or incomplete", 7)
 		}
-		if err := validateTransitionFieldsForHandoff(fields, selected.Fields, handoff != nil && handoff.inline); err != nil {
+		if err := validateTransitionScreen(fields, selected.Fields, handoff != nil && handoff.inline, handoff == nil); err != nil {
 			return nil, err
+		}
+		if handoff == nil || handoff.inline {
+			observed["issue_type_id"] = current.Fields.IssueType.ID
+			if current.Fields.Assignee == nil {
+				observed["assignee_present"] = false
+			} else {
+				observed["assignee_present"] = true
+				if string(current.Fields.Assignee) == "null" {
+					observed["assignee_before"] = nil
+				} else {
+					assignee, err := userFromRaw(current.Fields.Assignee)
+					if err != nil {
+						observed["assignee_invalid"] = true
+					} else {
+						observed["assignee_before"] = assignee
+					}
+				}
+			}
+			assigneeField, listed := selected.Fields["assignee"]
+			observed["assignee_set_supported"] = listed && hasOperation(assigneeField.Operations, "set") && assigneeField.Schema.Type == "user"
+			observed["assignee_required"] = listed && assigneeField.Required
+			if listed && assigneeField.AllowedValues != nil {
+				observed["assignee_allowed_values"] = assigneeField.AllowedValues
+			}
 		}
 		for _, name := range protectedFieldNames(fields) {
 			value, err := observedProtectedField(current, name)
@@ -280,8 +312,11 @@ func (c *Client) Observe(ctx context.Context, op string, input map[string]any) (
 			if err := c.validateRequestedVisibility(ctx, current.Fields.Project.ID, handoff.visibility); err != nil {
 				return nil, err
 			}
-			_, listed := selected.Fields["comment"]
+			commentField, listed := selected.Fields["comment"]
 			observed["comment_add_listed_on_screen"] = listed
+			if listed && commentField.Required {
+				observed["comment_required_on_screen"] = true
+			}
 			observed["comment_body"] = handoff.body
 			observed["comment_visibility"] = handoff.visibility
 		} else if handoff != nil {
@@ -304,6 +339,28 @@ func (c *Client) Observe(ctx context.Context, op string, input map[string]any) (
 	return observed, nil
 }
 
+func userIdentity(key, name string) map[string]any {
+	identity := map[string]any{}
+	if key != "" {
+		identity["key"] = key
+	}
+	if name != "" {
+		identity["name"] = name
+	}
+	return identity
+}
+
+func userFromRaw(raw json.RawMessage) (map[string]any, error) {
+	var user struct {
+		Key  string `json:"key"`
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(raw, &user) != nil || user.Key == "" && user.Name == "" {
+		return nil, errors.New("incomplete Jira user")
+	}
+	return userIdentity(user.Key, user.Name), nil
+}
+
 func (c *Client) readComment(ctx context.Context, issue, commentID string) (jiraComment, error) {
 	if !safeIdentifier(issue) || !safeIdentifier(commentID) {
 		return jiraComment{}, domain.Failure("INVALID_ARGUMENT", "comment target is invalid", 2)
@@ -321,6 +378,45 @@ func (c *Client) readComment(ctx context.Context, issue, commentID string) (jira
 		}
 	}
 	return out, nil
+}
+
+// VerifyComment reads one exact comment through its issue-scoped Jira route and
+// verifies the immutable handoff evidence before a separate transition request.
+func (c *Client) VerifyComment(ctx context.Context, issueID, commentID, principal string, expected map[string]any) error {
+	comment, err := c.readComment(ctx, issueID, commentID)
+	if err != nil {
+		return err
+	}
+	body, ok := expected["body"].(string)
+	if !ok || body == "" || normalizeCommentBody(comment.Body) != normalizeCommentBody(body) {
+		return domain.Failure("PRECONDITION_FAILED", "published handoff comment body does not match", 7)
+	}
+	matched := false
+	switch {
+	case strings.HasPrefix(principal, "key:"):
+		matched = comment.Author.Key != "" && comment.Author.Key == strings.TrimPrefix(principal, "key:")
+	case strings.HasPrefix(principal, "name:"):
+		matched = comment.Author.Name != "" && comment.Author.Name == strings.TrimPrefix(principal, "name:")
+	}
+	if !matched {
+		return domain.Failure("PRECONDITION_FAILED", "published handoff comment author does not match", 7)
+	}
+	wantVisibility, _ := expected["visibility"].(map[string]any)
+	if !reflect.DeepEqual(normalizeVisibility(comment.Visibility), normalizeVisibility(wantVisibility)) {
+		return domain.Failure("PRECONDITION_FAILED", "published handoff comment visibility does not match", 7)
+	}
+	return nil
+}
+
+func normalizeCommentBody(value string) string {
+	return strings.ReplaceAll(value, "\r\n", "\n")
+}
+
+func normalizeVisibility(value map[string]any) map[string]any {
+	if len(value) == 0 {
+		return nil
+	}
+	return map[string]any{"type": value["type"], "value": value["value"]}
 }
 
 func (c *Client) validateRequestedVisibility(ctx context.Context, projectID string, visibility map[string]any) error {
@@ -691,10 +787,10 @@ func transitionInput(input map[string]any) (string, map[string]any, *handoffInpu
 }
 
 func validateTransitionFields(values map[string]any, metadata map[string]fieldMetadata) error {
-	return validateTransitionFieldsForHandoff(values, metadata, false)
+	return validateTransitionScreen(values, metadata, false, false)
 }
 
-func validateTransitionFieldsForHandoff(values map[string]any, metadata map[string]fieldMetadata, inlineComment bool) error {
+func validateTransitionScreen(values map[string]any, metadata map[string]fieldMetadata, inlineComment, canDeriveAssignee bool) error {
 	if _, supplied := values["comment"]; supplied && inlineComment {
 		return domain.Failure("PRECONDITION_FAILED", "transition comment must be supplied only through handoff", 7)
 	}
@@ -706,6 +802,11 @@ func validateTransitionFieldsForHandoff(values map[string]any, metadata map[stri
 			continue
 		}
 		value, supplied := values[id]
+		if canDeriveAssignee && id == "assignee" && meta.Required && !supplied {
+			// take_work may derive the current Jira user after policy resolution.
+			// The service rejects the omission for every rule that cannot do so.
+			continue
+		}
 		if meta.Required && !supplied {
 			return domain.Failure("PRECONDITION_FAILED", "a required transition field is missing", 7)
 		}
